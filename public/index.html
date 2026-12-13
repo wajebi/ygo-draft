@@ -1,0 +1,256 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>YGO 드래프트</title>
+<style>
+:root{--bg:#fff;--fg:#1a1a1a;--card:#f1f1f4;--line:#d8d8e0;--accent:#4f46e5;--mut:#6b6b76;--ok:#16a34a;--bad:#dc2626}
+@media(prefers-color-scheme:dark){:root{--bg:#15151a;--fg:#ececf1;--card:#22222a;--line:#34343f;--accent:#8b93ff;--mut:#9a9aa8}}
+[hidden]{display:none!important}
+*{box-sizing:border-box}
+body{margin:0;font:15px/1.5 system-ui,-apple-system,"Malgun Gothic",sans-serif;background:var(--bg);color:var(--fg)}
+main{max-width:1100px;margin:0 auto;padding:16px}
+h1,h2{margin:.4em 0}
+h2{grid-column:1/-1;font-size:1.05rem;border-bottom:1px solid var(--line);padding-bottom:4px;margin-top:18px}
+.center{text-align:center;padding:12vh 0}
+.btn{font:inherit;padding:10px 20px;border:1px solid var(--accent);background:var(--accent);color:#fff;border-radius:8px;cursor:pointer}
+.btn.ghost{background:transparent;color:var(--accent)}
+.btn:disabled{opacity:.5;cursor:default}
+.bar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:8px 0}
+.top{position:sticky;top:0;z-index:5;background:var(--bg);border-bottom:1px solid var(--line);padding:8px 0;display:flex;gap:16px;flex-wrap:wrap;align-items:center}
+.top b{font-variant-numeric:tabular-nums}
+.badge{padding:2px 8px;border-radius:99px;font-size:.85rem;border:1px solid var(--ok);color:var(--ok)}
+.badge.off{border-color:var(--bad);color:var(--bad)}
+#conn{background:var(--bad);color:#fff;text-align:center;padding:4px}
+#board{display:grid;grid-template-columns:repeat(auto-fill,minmax(290px,1fr));gap:12px}
+.round{display:flex;gap:8px;background:var(--card);border-radius:10px;padding:8px;position:relative}
+.rn{position:absolute;top:-8px;left:8px;background:var(--line);border-radius:99px;padding:0 8px;font-size:.75rem}
+.card{flex:1;min-width:0;padding:4px;border:2px solid transparent;border-radius:8px;background:none;color:inherit;font:inherit;cursor:pointer;text-align:center}
+.card img{width:100%;aspect-ratio:421/614;object-fit:cover;border-radius:4px;background:var(--line)}
+.card .nm{display:block;font-size:.8rem;line-height:1.25;margin-top:4px;word-break:keep-all}
+.card.sel{border-color:var(--accent)}
+.card.chosen{border-color:var(--ok)}
+.card.dim{opacity:.35}
+.card:disabled{cursor:default}
+#detail{position:sticky;bottom:0;background:var(--card);border-top:2px solid var(--accent);padding:10px 12px;margin-top:16px;max-height:38vh;overflow:auto}
+#detail .meta{color:var(--mut);font-size:.85rem}
+#detail p{margin:.4em 0;white-space:pre-wrap}
+.deck{margin-bottom:28px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(72px,1fr));gap:6px;margin:6px 0 12px}
+.grid img{width:100%;aspect-ratio:421/614;object-fit:cover;border-radius:3px;background:var(--line)}
+</style>
+</head>
+<body>
+<div id="conn" hidden>연결이 끊겼습니다. 다시 연결하는 중…</div>
+<main>
+  <section id="home" class="center">
+    <h1>유희왕 드래프트</h1>
+    <p>랜덤 상대와 매칭되어 카드를 고르고, 고르지 않은 카드는 상대 덱으로 갑니다.<br>메인 덱 20번, 엑스트라 덱 7번 · 제한 시간 5분</p>
+    <button id="start" class="btn">매칭 시작</button>
+  </section>
+
+  <section id="queue" class="center" hidden>
+    <h1 id="qtext">상대를 찾는 중…</h1>
+    <button id="cancel" class="btn ghost">취소</button>
+  </section>
+
+  <section id="draft" hidden>
+    <div class="top">
+      <span>남은 시간 <b id="timer">--:--</b></span>
+      <span>내 선택 <b id="mine">0/27</b></span>
+      <span>상대 선택 <b id="opp">0/27</b></span>
+      <span id="presence" class="badge">상대 접속 중</span>
+    </div>
+    <div id="board"></div>
+    <div id="detail">
+      <div class="meta">카드를 눌러 확인한 뒤 &lsquo;확정&rsquo;을 누르세요. 한 번 확정하면 바꿀 수 없습니다.</div>
+      <div id="dname"><b></b></div>
+      <div id="dmeta" class="meta"></div>
+      <p id="dtext"></p>
+      <button id="confirm" class="btn" hidden>이 카드로 확정</button>
+    </div>
+  </section>
+
+  <section id="result" hidden>
+    <h1>드래프트 완료</h1>
+    <div id="res"></div>
+    <button id="again" class="btn ghost">새 드래프트</button>
+  </section>
+</main>
+
+<script type="module">
+import { imageUrl, downloadYdk } from './lib.js';
+
+const $ = (s) => document.querySelector(s);
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+const show = (id) => ['home', 'queue', 'draft', 'result'].forEach((x) => ($('#' + x).hidden = x !== id));
+const wsUrl = (p) => `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}${p}`;
+const loadSession = () => { try { return JSON.parse(localStorage.getItem('ygo-session')); } catch { return null; } };
+
+let cards = {};
+const cardsReady = fetch('/cards.json').then((r) => r.json()).then((j) => (cards = j));
+let session = loadSession(), S = null, ws = null, retry = 0, built = false, sel = null;
+
+/* ---------- 매칭 ---------- */
+$('#start').onclick = () => {
+  show('queue'); $('#qtext').textContent = '상대를 찾는 중…';
+  const q = new WebSocket(wsUrl('/api/queue'));
+  q.onopen = () => q.send('join');
+  q.onmessage = (e) => {
+    const m = JSON.parse(e.data);
+    if (m.type !== 'matched') return;
+    session = { roomId: m.roomId, token: m.token };
+    localStorage.setItem('ygo-session', JSON.stringify(session));
+    connectRoom();
+  };
+  q.onerror = () => { alert('서버에 연결할 수 없습니다.'); show('home'); };
+  $('#cancel').onclick = () => { q.close(); show('home'); };
+};
+
+/* ---------- 방 연결 / 재접속 ---------- */
+async function connectRoom() {
+  if (!S) { $('#qtext').textContent = '드래프트에 연결하는 중…'; show('queue'); $('#cancel').hidden = true; }
+  await cardsReady;
+  const w = (ws = new WebSocket(wsUrl(`/api/room/${session.roomId}?token=${session.token}`)));
+  w.onopen = () => { retry = 0; $('#conn').hidden = true; };
+  w.onmessage = (e) => { let m; try { m = JSON.parse(e.data); } catch { return; } handle(m); };
+  w.onclose = (ev) => {
+    if (w !== ws) return;
+    if (ev.code === 4000) { alert('다른 탭/창에서 접속하여 이 연결이 종료되었습니다.'); return; }
+    if (ev.code === 1000) return;
+    if (!S && retry >= 2) { endSession(); alert('진행 중인 드래프트를 찾을 수 없습니다.'); return; }
+    $('#conn').hidden = false;
+    setTimeout(connectRoom, Math.min(1000 * 2 ** retry++, 8000));
+  };
+}
+setInterval(() => ws?.readyState === 1 && ws.send('ping'), 25000);
+
+function endSession() {
+  localStorage.removeItem('ygo-session');
+  session = S = null; built = false; sel = null; ws?.close(); ws = null;
+  $('#conn').hidden = true; $('#cancel').hidden = false; show('home');
+}
+
+function handle(m) {
+  if (m.type === 'state') { S = { ...m, offset: m.now - Date.now() }; render(); }
+  else if (!S) return;
+  else if (m.type === 'picked') { S.picks[m.round] = m.choice; sel = null; updateBoard(); }
+  else if (m.type === 'progress') { S.opponentDone = m.done; updateHeader(); }
+  else if (m.type === 'presence') { S.opponentOnline = m.online; updateHeader(); }
+}
+
+/* ---------- 드래프트 화면 ---------- */
+function cardImg(id, cls) {
+  const img = el('img'); img.loading = 'lazy'; img.alt = cards[id]?.name ?? String(id); img.src = imageUrl(id);
+  if (cls) img.className = cls; return img;
+}
+
+function render() {
+  if (S.phase === 'done') return renderResult();
+  show('draft');
+  if (!built) { buildBoard(); built = true; }
+  updateBoard(); updateHeader();
+}
+
+function buildBoard() {
+  const root = $('#board'); root.replaceChildren();
+  S.pairs.forEach((pair, i) => {
+    if (i === 0) root.append(el('h2', null, '메인 덱'));
+    if (i === S.mainRounds) root.append(el('h2', null, '엑스트라 덱'));
+    const row = el('div', 'round'); row.dataset.i = i;
+    row.append(el('div', 'rn', String(i < S.mainRounds ? i + 1 : i - S.mainRounds + 1)));
+    pair.forEach((id, c) => {
+      const b = el('button', 'card'); b.dataset.c = c;
+      b.append(cardImg(id), el('span', 'nm', cards[id]?.name ?? id));
+      b.onclick = () => { if (S.picks[i] !== null) return; sel = { i, c }; updateBoard(); showDetail(id, true); };
+      row.append(b);
+    });
+    root.append(row);
+  });
+}
+
+function updateBoard() {
+  document.querySelectorAll('.round').forEach((row) => {
+    const i = +row.dataset.i, pick = S.picks[i];
+    row.querySelectorAll('.card').forEach((b) => {
+      const c = +b.dataset.c;
+      b.classList.toggle('chosen', pick === c);
+      b.classList.toggle('dim', pick !== null && pick !== c);
+      b.classList.toggle('sel', pick === null && sel?.i === i && sel.c === c);
+      b.disabled = pick !== null;
+    });
+  });
+  if (!sel) $('#confirm').hidden = true;
+  updateHeader();
+}
+
+function showDetail(id, canConfirm) {
+  const c = cards[id] ?? {};
+  $('#dname b').textContent = c.name ?? String(id);
+  $('#dmeta').textContent = [c.localizedAttribute, c.level != null && `레벨/랭크 ${c.level}`, c.atk != null && `ATK ${c.atk}`, c.def != null && `DEF ${c.def}`, ...(c.properties ?? [])].filter(Boolean).join(' / ');
+  $('#dtext').textContent = c.effectText ?? '';
+  $('#confirm').hidden = !canConfirm;
+}
+
+$('#confirm').onclick = () => {
+  if (!sel || ws?.readyState !== 1) return;
+  ws.send(JSON.stringify({ type: 'pick', round: sel.i, choice: sel.c }));
+  $('#confirm').hidden = true;
+};
+
+function updateHeader() {
+  const total = S.pairs.length;
+  $('#mine').textContent = `${S.picks.filter((x) => x !== null).length}/${total}`;
+  $('#opp').textContent = `${S.opponentDone}/${total}`;
+  const p = $('#presence');
+  p.textContent = S.opponentOnline ? '상대 접속 중' : '⚠ 상대 접속 끊김';
+  p.classList.toggle('off', !S.opponentOnline);
+}
+
+setInterval(() => {
+  if (!S || S.phase !== 'drafting') return;
+  const left = Math.max(0, S.deadline - (Date.now() + S.offset));
+  $('#timer').textContent = left > 0
+    ? `${String(Math.floor(left / 60000)).padStart(2, '0')}:${String(Math.floor(left / 1000) % 60).padStart(2, '0')}`
+    : '종료 · 자동 선택 중…';
+}, 500);
+
+/* ---------- 결과 화면 ---------- */
+function textList(d) {
+  const lines = [];
+  for (const [label, ids] of [['메인', d.main], ['엑스트라', d.extra]]) {
+    const n = new Map(); ids.forEach((id) => n.set(id, (n.get(id) ?? 0) + 1));
+    lines.push(`[${label}]`, ...[...n].map(([id, k]) => `${cards[id]?.name ?? id} x${k}`));
+  }
+  return lines.join('\n');
+}
+
+function deckView(title, d, fname) {
+  const box = el('div', 'deck');
+  box.append(el('h2', null, `${title} — 메인 ${d.main.length}장 / 엑스트라 ${d.extra.length}장`));
+  const bar = el('div', 'bar');
+  const b1 = el('button', 'btn', '.ydk 다운로드'); b1.onclick = () => downloadYdk(d, cards, fname);
+  const b2 = el('button', 'btn ghost', '카드 목록 복사');
+  b2.onclick = async () => { await navigator.clipboard.writeText(textList(d)); b2.textContent = '복사됨'; };
+  bar.append(b1, b2); box.append(bar);
+  for (const [label, ids] of [['메인', d.main], ['엑스트라', d.extra]]) {
+    box.append(el('div', 'meta', label));
+    const g = el('div', 'grid');
+    ids.forEach((id) => { const im = cardImg(id); im.title = cards[id]?.name ?? ''; g.append(im); });
+    box.append(g);
+  }
+  return box;
+}
+
+function renderResult() {
+  show('result');
+  $('#res').replaceChildren(deckView('내 덱', S.result.me, 'my-deck.ydk'), deckView('상대 덱', S.result.opponent, 'opponent-deck.ydk'));
+}
+$('#again').onclick = endSession;
+
+/* ---------- 시작 ---------- */
+if (session) connectRoom(); else show('home');
+</script>
+</body>
+</html>
