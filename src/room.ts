@@ -8,6 +8,11 @@ import {
 
 const STATE_VERSION = 3;
 
+// ---- 채팅 (드래프트 종료 후, 방이 유지되는 동안) ----
+const CHAT_MAX_LEN = 200;     // 메시지 최대 길이
+const CHAT_MAX_MSGS = 200;    // 방에 보관하는 최대 메시지 수 (오래된 것부터 삭제)
+const CHAT_MIN_GAP_MS = 500;  // 같은 플레이어의 연속 전송 최소 간격
+
 interface State {
   v: number;
   // drafting: 카드 선택 중 / choosing: 먼저 끝낸 플레이어가 선·후공 선택 중 / done: 종료
@@ -23,17 +28,24 @@ interface State {
   endedAt: number | null;
 }
 
+interface ChatMsg { from: Seat; text: string; at: number }
+
 const count = (a: (Picks | null)[]) => a.filter((x) => x !== null).length;
 const other = (p: number) => (1 - p) as Seat;
 
 export class Room extends DurableObject<Env> {
   private s: State | undefined;
+  private chat: ChatMsg[] = [];
+  private lastChatAt: [number, number] = [0, 0]; // 도배 방지용 (메모리에만 보관)
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     ctx.blockConcurrencyWhile(async () => {
       const s = await ctx.storage.get<State>('s');
-      if (s?.v === STATE_VERSION) this.s = s;
+      if (s?.v === STATE_VERSION) {
+        this.s = s;
+        this.chat = (await ctx.storage.get<ChatMsg[]>('chat')) ?? [];
+      }
       else if (s) await ctx.storage.deleteAll(); // 규칙이 바뀌기 전의 방은 호환되지 않으므로 폐기
     });
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'));
@@ -78,8 +90,26 @@ export class Room extends DurableObject<Env> {
     let m: any;
     try { m = JSON.parse(raw); } catch { return; }
 
+    if (m?.type === 'chat') return this.onChat(s, p, m, now);
     if (s.phase === 'drafting') await this.onPick(s, p, m, now);
     else if (s.phase === 'choosing') await this.onTurn(s, p, m, now);
+  }
+
+  // ---- 채팅: 드래프트가 끝난 뒤(선·후공 단계 포함) 두 플레이어끼리만 ----
+  private async onChat(s: State, p: Seat, m: any, now: number) {
+    if (s.phase === 'drafting' || typeof m.text !== 'string') return;
+    // 제어문자 제거, 공백 정리, 길이 제한
+    const text = m.text.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, CHAT_MAX_LEN);
+    if (!text) return;
+    if (now - this.lastChatAt[p] < CHAT_MIN_GAP_MS) return;
+    this.lastChatAt[p] = now;
+
+    this.chat.push({ from: p, text, at: now });
+    if (this.chat.length > CHAT_MAX_MSGS) this.chat.splice(0, this.chat.length - CHAT_MAX_MSGS);
+    await this.ctx.storage.put('chat', this.chat); // 재접속/하이버네이션 후에도 유지
+
+    const at = now;
+    for (const seat of [0, 1] as const) this.sendTo(seat, { type: 'chat', msg: { mine: seat === p, text, at } });
   }
 
   // ---- 1) 드래프트: 라운드마다 5장 중 3장 ----
@@ -180,8 +210,9 @@ export class Room extends DurableObject<Env> {
     if (s.phase === 'drafting') return this.endDraft();
     if (s.phase === 'choosing') return this.finish(randInt(2) as Seat, 'timeout', s.chooser);
     for (const ws of this.ctx.getWebSockets()) try { ws.close(1000, 'room expired'); } catch {}
-    await this.ctx.storage.deleteAll();
+    await this.ctx.storage.deleteAll(); // 채팅 기록도 함께 삭제됨
     this.s = undefined;
+    this.chat = [];
   }
 
   // 플레이어 p에게 보내도 되는 정보만 담는다. (상대 packs/picks는 절대 포함하지 않음)
@@ -200,6 +231,7 @@ export class Room extends DurableObject<Env> {
       const d = buildDecks(s.packs, s.picks as Picks[][]);
       snap.result = { me: d[p], opponent: d[other(p)] };
     }
+    if (s.phase !== 'drafting') snap.chat = this.chat.map((c) => ({ mine: c.from === p, text: c.text, at: c.at }));
     if (s.phase === 'choosing') snap.choose = { byMe: s.chooser === p, deadline: s.chooseDeadline };
     if (s.phase === 'done') {
       const t = s.turn!;
