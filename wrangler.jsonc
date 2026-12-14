@@ -1,11 +1,11 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "ygo-draft",                 // Cloudflare¿¡ ¸¸µç Worker ÀÌ¸§°ú ¹İµå½Ã °°¾Æ¾ß ÇÔ
+  "name": "ygo-draft",                 // Cloudflareì— ë§Œë“  Worker ì´ë¦„ê³¼ ë°˜ë“œì‹œ ê°™ì•„ì•¼ í•¨
   "main": "src/index.ts",
   "compatibility_date": "2025-11-01",
   "assets": {
     "directory": "./public",
-    "run_worker_first": ["/api/*"]     // /api/* ´Â Ç×»ó Worker°¡ Ã³¸®
+    "run_worker_first": ["/api/*"]     // /api/* ëŠ” í•­ìƒ Workerê°€ ì²˜ë¦¬
   },
   "durable_objects": {
     "bindings": [
