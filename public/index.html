@@ -13,7 +13,7 @@ body{margin:0;font:15px/1.5 system-ui,-apple-system,"Malgun Gothic",sans-serif;b
 main{max-width:1100px;margin:0 auto;padding:16px}
 h1,h2{margin:.4em 0}
 h2{grid-column:1/-1;font-size:1.05rem;border-bottom:1px solid var(--line);padding-bottom:4px;margin-top:18px}
-.center{text-align:center;padding:12vh 0}
+.center{text-align:center;padding:8vh 0 4vh}
 .btn{font:inherit;padding:10px 20px;border:1px solid var(--accent);background:var(--accent);color:#fff;border-radius:8px;cursor:pointer}
 .btn.ghost{background:transparent;color:var(--accent)}
 .btn:disabled{opacity:.5;cursor:default}
@@ -24,7 +24,8 @@ h2{grid-column:1/-1;font-size:1.05rem;border-bottom:1px solid var(--line);paddin
 .badge.off{border-color:var(--bad);color:var(--bad)}
 #conn{background:var(--bad);color:#fff;text-align:center;padding:4px}
 .sub{color:var(--mut);font-size:.85rem}
-#pair{display:flex;gap:16px;justify-content:center;max-width:620px;margin:12px auto}
+#pair{display:grid;grid-template-columns:repeat(5,1fr);gap:10px;max-width:900px;margin:12px auto}
+@media(max-width:640px){#pair{grid-template-columns:repeat(3,1fr)}}
 #pair .card{padding:6px;border-radius:10px;background:var(--card)}
 #pair .card .nm{font-size:.95rem;margin-top:6px}
 #waiting{text-align:center;padding:40px 12px;color:var(--mut)}
@@ -37,6 +38,16 @@ h2{grid-column:1/-1;font-size:1.05rem;border-bottom:1px solid var(--line);paddin
 #detail .meta{color:var(--mut);font-size:.85rem}
 #detail p{margin:.4em 0;white-space:pre-wrap}
 .deck{margin-bottom:28px}
+.turnbox{border-left:4px solid var(--accent);background:var(--card);border-radius:6px;padding:8px 14px;margin:12px 0}
+.turnbox h2{border:0;margin:.2em 0;padding:0}
+.turnbox p{margin:.3em 0}
+.rooms{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:10px;margin:8px 0 32px}
+.room{font:inherit;color:inherit;text-align:left;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px;cursor:pointer}
+.room:hover{border-color:var(--accent)}
+.room .head{display:flex;justify-content:space-between;gap:8px;font-size:.9rem}
+.room .row{display:flex;gap:6px;align-items:center;margin-top:6px}
+.room .row b{width:4.6em;font-size:.78rem;color:var(--mut);font-weight:600}
+.room img{width:44px;aspect-ratio:421/614;object-fit:cover;border-radius:3px;background:var(--line)}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(72px,1fr));gap:6px;margin:6px 0 12px}
 .grid img{width:100%;aspect-ratio:421/614;object-fit:cover;border-radius:3px;background:var(--line)}
 </style>
@@ -44,10 +55,17 @@ h2{grid-column:1/-1;font-size:1.05rem;border-bottom:1px solid var(--line);paddin
 <body>
 <div id="conn" hidden>연결이 끊겼습니다. 다시 연결하는 중…</div>
 <main>
-  <section id="home" class="center">
-    <h1>유희왕 드래프트</h1>
-    <p>랜덤 상대와 매칭되어 카드를 고르고, 고르지 않은 카드는 상대 덱으로 갑니다.<br>메인 덱 20번 → 엑스트라 덱 7번 · 카드 2장씩 차례로 공개 · 제한 시간 5분</p>
-    <button id="start" class="btn">매칭 시작</button>
+  <section id="home">
+    <div class="center">
+      <h1>유희왕 드래프트</h1>
+      <p>랜덤 상대와 매칭되어, 라운드마다 제시되는 카드 5장 중 3장을 고릅니다. 고르지 않은 2장은 상대 덱으로 갑니다.<br>
+         메인 덱 8라운드 → 엑스트라 덱 3라운드 (메인 40장 / 엑스트라 15장) · 제한 시간 5분<br>
+         상대보다 먼저 끝내면 선공/후공을 직접 정할 수 있습니다.</p>
+      <button id="start" class="btn">매칭 시작</button>
+    </div>
+    <h2>최근 종료된 방 <span class="sub">(24시간 동안 보관 · 클릭하면 양쪽 덱과 선후공을 볼 수 있어요)</span></h2>
+    <div class="bar"><button id="reload" class="btn ghost">새로고침</button><span id="roomsmsg" class="sub"></span></div>
+    <div id="rooms" class="rooms"></div>
   </section>
 
   <section id="queue" class="center" hidden>
@@ -58,42 +76,55 @@ h2{grid-column:1/-1;font-size:1.05rem;border-bottom:1px solid var(--line);paddin
   <section id="draft" hidden>
     <div class="top">
       <span>남은 시간 <b id="timer">--:--</b></span>
-      <span>내 선택 <b id="mine">0/27</b></span>
-      <span>상대 선택 <b id="opp">0/27</b></span>
+      <span>내 진행 <b id="mine">0/11</b></span>
+      <span>상대 진행 <b id="opp">0/11</b></span>
       <span id="presence" class="badge">상대 접속 중</span>
     </div>
     <h2 id="ctitle"></h2>
     <div id="pair"></div>
-    <div id="waiting" hidden>내 선택을 모두 마쳤습니다.<br>상대가 선택을 마치거나 제한 시간이 지나면 결과가 공개됩니다.</div>
+    <div id="waiting" hidden>내 선택을 모두 마쳤습니다.<br>상대가 선택을 마치거나 제한 시간이 지나면 덱이 공개됩니다.<br>상대보다 먼저 끝냈다면 선공/후공을 직접 정할 수 있어요.</div>
     <div id="detail">
-      <div id="dhint" class="meta">카드를 눌러 확인한 뒤 &lsquo;확정&rsquo;을 누르세요. 확정하면 바꿀 수 없고, 그 뒤에 다음 카드가 공개됩니다.</div>
+      <div id="dhint" class="meta"></div>
       <div id="dname"><b></b></div>
       <div id="dmeta" class="meta"></div>
       <p id="dtext"></p>
-      <button id="confirm" class="btn" hidden>이 카드로 확정</button>
+      <button id="confirm" class="btn" hidden disabled></button>
     </div>
     <div id="mypicks"></div>
   </section>
 
   <section id="result" hidden>
-    <h1>드래프트 완료</h1>
+    <h1 id="rtitle">드래프트 완료</h1>
+    <div id="turnbox" class="turnbox"></div>
     <div id="res"></div>
     <button id="again" class="btn ghost">새 드래프트</button>
+  </section>
+
+  <section id="view" hidden>
+    <div class="bar"><button id="vback" class="btn ghost">← 목록으로</button></div>
+    <h1>종료된 방</h1>
+    <p id="vmeta" class="sub"></p>
+    <div id="vturn" class="turnbox"></div>
+    <div id="vdecks"></div>
   </section>
 </main>
 
 <script type="module">
-import { imageUrl, downloadYdk } from './lib.js';
+import { imageUrl, downloadYdk, turnSummary, ago } from './lib.js';
 
 const $ = (s) => document.querySelector(s);
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
-const show = (id) => ['home', 'queue', 'draft', 'result'].forEach((x) => ($('#' + x).hidden = x !== id));
+const SECTIONS = ['home', 'queue', 'draft', 'result', 'view'];
+const show = (id) => { SECTIONS.forEach((x) => ($('#' + x).hidden = x !== id)); if (id === 'home') loadArchive(); };
 const wsUrl = (p) => `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}${p}`;
 const loadSession = () => { try { return JSON.parse(localStorage.getItem('ygo-session')); } catch { return null; } };
+const ROOM_ID = /^[0-9a-f]{64}$/;
+const DEFAULT_HINT = '카드를 눌러 내용을 확인하고, 마음에 드는 카드를 선택하세요. 선택하지 않은 카드는 상대 덱으로 갑니다. 확정하면 바꿀 수 없고, 그 뒤에 다음 카드가 공개됩니다.';
 
 let cards = {};
 const cardsReady = fetch('/cards.json').then((r) => r.json()).then((j) => (cards = j));
-let session = loadSession(), S = null, ws = null, retry = 0, sel = null, busy = false;
+let session = loadSession(), S = null, ws = null, retry = 0, busy = false;
+const sel = new Set(); // 현재 라운드에서 선택 중인 카드 인덱스
 
 /* ---------- 매칭 ---------- */
 $('#start').onclick = () => {
@@ -131,17 +162,17 @@ setInterval(() => ws?.readyState === 1 && ws.send('ping'), 25000);
 
 function endSession() {
   localStorage.removeItem('ygo-session');
-  session = S = null; sel = null; busy = false; ws?.close(); ws = null;
+  session = S = null; sel.clear(); busy = false; ws?.close(); ws = null;
   $('#conn').hidden = true; $('#cancel').hidden = false; show('home');
 }
 
 function handle(m) {
-  if (m.type === 'state') { S = { ...m, offset: m.now - Date.now() }; sel = null; busy = false; render(); }
+  if (m.type === 'state') { S = { ...m, offset: m.now - Date.now() }; sel.clear(); busy = false; render(); }
   else if (!S) return;
   else if (m.type === 'picked') {
-    S.picks[m.round] = m.choice;
-    if (m.next) S.pairs[m.round + 1] = m.next; // 다음 쌍은 확정 후에야 도착
-    sel = null; busy = false; render();
+    S.picks[m.round] = m.choices;
+    if (m.next) S.packs[m.round + 1] = m.next; // 다음 팩은 확정 후에야 도착
+    sel.clear(); busy = false; render();
   }
   else if (m.type === 'progress') { S.opponentDone = m.done; updateHeader(); }
   else if (m.type === 'presence') { S.opponentOnline = m.online; updateHeader(); }
@@ -156,35 +187,50 @@ function cardImg(id, cls) {
 const curIndex = () => S.picks.filter((x) => x !== null).length;
 
 function render() {
-  if (S.phase === 'done') return renderResult();
+  if (S.phase !== 'drafting') return renderResult();
   show('draft');
   renderCurrent(); renderPicks(); updateHeader();
 }
 
+function setHint(text) { $('#dhint').textContent = text; $('#dhint').hidden = !text; }
+
 function resetDetail() {
   $('#dname b').textContent = ''; $('#dmeta').textContent = ''; $('#dtext').textContent = '';
-  $('#confirm').hidden = true; $('#dhint').hidden = false;
+  setHint(DEFAULT_HINT);
+}
+
+function syncSelection() {
+  document.querySelectorAll('#pair .card').forEach((x) => x.classList.toggle('sel', sel.has(+x.dataset.c)));
+  const btn = $('#confirm');
+  btn.textContent = `선택한 ${sel.size}/${S.pickCount}장 확정`;
+  btn.disabled = busy || sel.size !== S.pickCount;
 }
 
 function renderCurrent() {
   const cur = curIndex(), box = $('#pair');
   box.replaceChildren(); resetDetail();
-  if (cur >= S.rounds) { $('#ctitle').textContent = '선택 완료'; $('#waiting').hidden = false; return; }
-  $('#waiting').hidden = true;
-  $('#ctitle').textContent = cur < S.mainRounds
+  if (cur >= S.rounds) {
+    $('#ctitle').textContent = '선택 완료'; $('#waiting').hidden = false; $('#confirm').hidden = true; return;
+  }
+  $('#waiting').hidden = true; $('#confirm').hidden = false;
+  const label = cur < S.mainRounds
     ? `메인 덱 ${cur + 1} / ${S.mainRounds}`
     : `엑스트라 덱 ${cur - S.mainRounds + 1} / ${S.rounds - S.mainRounds}`;
-  S.pairs[cur].forEach((id, c) => {
+  $('#ctitle').textContent = `${label} — ${S.packSize}장 중 ${S.pickCount}장 선택`;
+  S.packs[cur].forEach((id, c) => {
     const b = el('button', 'card'); b.dataset.c = c;
     b.append(cardImg(id), el('span', 'nm', cards[id]?.name ?? id));
     b.onclick = () => {
       if (busy) return;
-      sel = { i: cur, c };
-      box.querySelectorAll('.card').forEach((x) => x.classList.toggle('sel', +x.dataset.c === c));
-      showDetail(id, true);
+      let note = '';
+      if (sel.has(c)) sel.delete(c);
+      else if (sel.size < S.pickCount) sel.add(c);
+      else note = `이미 ${S.pickCount}장을 골랐습니다. 바꾸려면 먼저 선택한 카드를 눌러 해제하세요.`;
+      showDetail(id, note); syncSelection();
     };
     box.append(b);
   });
+  syncSelection();
 }
 
 function renderPicks() {
@@ -193,31 +239,33 @@ function renderPicks() {
   if (cur === 0) return;
   for (const [label, from, to] of [['메인', 0, Math.min(cur, S.mainRounds)], ['엑스트라', S.mainRounds, cur]]) {
     if (to <= from) continue;
-    root.append(el('h2', null, `내가 고른 카드 — ${label} ${to - from}장`));
+    root.append(el('h2', null, `내가 고른 카드 — ${label} ${(to - from) * S.pickCount}장`));
     const g = el('div', 'grid');
     for (let i = from; i < to; i++) {
-      const id = S.pairs[i][S.picks[i]];
-      const im = cardImg(id); im.title = cards[id]?.name ?? ''; im.style.cursor = 'pointer';
-      im.onclick = () => { sel = null; $('#confirm').hidden = true; showDetail(id, false); };
-      g.append(im);
+      for (const c of S.picks[i]) {
+        const id = S.packs[i][c];
+        const im = cardImg(id); im.title = cards[id]?.name ?? ''; im.style.cursor = 'pointer';
+        im.onclick = () => showDetail(id, '');
+        g.append(im);
+      }
     }
     root.append(g);
   }
 }
 
-function showDetail(id, canConfirm) {
+function showDetail(id, note) {
   const c = cards[id] ?? {};
   $('#dname b').textContent = c.name ?? String(id);
   $('#dmeta').textContent = [c.localizedAttribute, c.level != null && `레벨/랭크 ${c.level}`, c.atk != null && `ATK ${c.atk}`, c.def != null && `DEF ${c.def}`, ...(c.properties ?? [])].filter(Boolean).join(' / ');
   $('#dtext').textContent = c.effectText ?? '';
-  $('#confirm').hidden = !canConfirm; $('#dhint').hidden = true;
+  setHint(note);
 }
 
 $('#confirm').onclick = () => {
-  if (!sel || busy || ws?.readyState !== 1) return;
+  if (busy || sel.size !== S.pickCount || ws?.readyState !== 1) return;
   busy = true; // 서버 응답(picked)이 올 때까지 중복 전송 방지
-  ws.send(JSON.stringify({ type: 'pick', round: sel.i, choice: sel.c }));
-  $('#confirm').hidden = true;
+  ws.send(JSON.stringify({ type: 'pick', round: curIndex(), choices: [...sel].sort((a, b) => a - b) }));
+  $('#confirm').disabled = true;
 };
 
 function updateHeader() {
@@ -229,15 +277,22 @@ function updateHeader() {
   p.classList.toggle('off', !S.opponentOnline);
 }
 
+const mmss = (ms) => `${String(Math.floor(ms / 60000)).padStart(2, '0')}:${String(Math.floor(ms / 1000) % 60).padStart(2, '0')}`;
+
 setInterval(() => {
-  if (!S || S.phase !== 'drafting') return;
-  const left = Math.max(0, S.deadline - (Date.now() + S.offset));
-  $('#timer').textContent = left > 0
-    ? `${String(Math.floor(left / 60000)).padStart(2, '0')}:${String(Math.floor(left / 1000) % 60).padStart(2, '0')}`
-    : '종료 · 자동 선택 중…';
+  if (!S) return;
+  const now = Date.now() + S.offset;
+  if (S.phase === 'drafting') {
+    const left = Math.max(0, S.deadline - now);
+    $('#timer').textContent = left > 0 ? mmss(left) : '종료 · 자동 선택 중…';
+  } else if (S.phase === 'choosing') {
+    const cd = $('#cdl'); if (!cd) return;
+    const left = Math.max(0, S.choose.deadline - now);
+    cd.textContent = left > 0 ? mmss(left) : '시간 초과 · 서버가 결정 중…';
+  }
 }, 500);
 
-/* ---------- 결과 화면 ---------- */
+/* ---------- 덱 표시 (결과 / 종료된 방 공용) ---------- */
 function textList(d) {
   const lines = [];
   for (const [label, ids] of [['메인', d.main], ['엑스트라', d.extra]]) {
@@ -264,14 +319,116 @@ function deckView(title, d, fname) {
   return box;
 }
 
+/* ---------- 결과 화면 (선·후공 선택 포함) ---------- */
 function renderResult() {
   show('result');
+  const choosing = S.phase === 'choosing';
+  $('#rtitle').textContent = choosing ? '드래프트 종료' : '드래프트 완료';
+  $('#again').hidden = choosing;
+  renderTurn();
   $('#res').replaceChildren(deckView('내 덱', S.result.me, 'my-deck.ydk'), deckView('상대 덱', S.result.opponent, 'opponent-deck.ydk'));
+}
+
+function renderTurn() {
+  const box = $('#turnbox'); box.replaceChildren();
+  if (S.phase === 'choosing') {
+    const timer = el('p', 'sub'); timer.append('남은 시간 ', Object.assign(el('b'), { id: 'cdl' }));
+    if (S.choose.byMe) {
+      box.append(el('h2', null, '선공 / 후공을 정하세요'), el('p', null, '상대보다 먼저 선택을 마쳤습니다. 아래 덱을 확인하고 정해 주세요. 시간 안에 정하지 않으면 서버가 무작위로 정합니다.'), timer);
+      const bar = el('div', 'bar');
+      for (const [label, first] of [['선공', true], ['후공', false]]) {
+        const b = el('button', 'btn', label);
+        b.onclick = () => {
+          if (busy || ws?.readyState !== 1) return;
+          busy = true; ws.send(JSON.stringify({ type: 'turn', first }));
+          bar.querySelectorAll('button').forEach((x) => (x.disabled = true));
+        };
+        bar.append(b);
+      }
+      box.append(bar);
+    } else {
+      box.append(el('h2', null, '상대가 선공/후공을 정하는 중…'), el('p', null, '상대가 먼저 선택을 마쳐 선공/후공을 정할 권리를 얻었습니다.'), timer);
+    }
+    return;
+  }
+  const t = S.turn;
+  const { first, reason } = turnSummary(
+    { first: t.firstIsMe ? 0 : 1, by: t.by, chooser: t.chooserIsMe == null ? null : t.chooserIsMe ? 0 : 1 },
+    ['나', '상대'],
+  );
+  box.append(el('h2', null, `선공: ${first}`), el('p', 'sub', reason));
 }
 $('#again').onclick = endSession;
 
+/* ---------- 종료된 방 목록 (메인 페이지) ---------- */
+let archiveSeq = 0;
+async function loadArchive() {
+  const seq = ++archiveSeq, msg = $('#roomsmsg');
+  try {
+    const r = await fetch('/api/archive', { cache: 'no-cache' });
+    if (!r.ok) throw new Error(r.status);
+    const { now, rooms } = await r.json();
+    if (seq !== archiveSeq) return;
+    renderRooms(rooms, now); msg.textContent = '';
+  } catch { if (seq === archiveSeq) msg.textContent = '목록을 불러오지 못했습니다.'; }
+}
+
+const PLAYER = ['플레이어 1', '플레이어 2'];
+
+function renderRooms(rooms, now) {
+  const box = $('#rooms'); box.replaceChildren();
+  if (!rooms.length) { box.append(el('p', 'sub', '최근 24시간 동안 종료된 방이 없습니다.')); return; }
+  for (const r of rooms) {
+    const b = el('button', 'room');
+    const head = el('div', 'head');
+    head.append(el('b', null, `${ago(now - r.endedAt)} 종료`), el('span', 'sub', `선공: ${PLAYER[r.turn.first]}`));
+    b.append(head);
+    r.preview.forEach((ids, p) => {
+      const row = el('div', 'row'); row.append(el('b', null, PLAYER[p]));
+      ids.forEach((id) => row.append(cardImg(id)));
+      b.append(row);
+    });
+    b.onclick = () => { location.hash = r.id; };
+    box.append(b);
+  }
+}
+$('#reload').onclick = loadArchive;
+setInterval(() => { if (!$('#home').hidden && !document.hidden) loadArchive(); }, 30000);
+
+/* ---------- 종료된 방 상세 ---------- */
+async function openRoom(id) {
+  if (!$('#draft').hidden || !$('#queue').hidden) return; // 내 드래프트 진행 중에는 이동하지 않음
+  await cardsReady;
+  const r = await fetch(`/api/archive/${id}`);
+  if (!r.ok) {
+    alert('이 방의 기록을 찾을 수 없습니다. (보관 기간 24시간이 지났을 수 있습니다.)');
+    history.replaceState(null, '', location.pathname + location.search); show('home'); return;
+  }
+  renderView(await r.json());
+}
+
+function renderView(d) {
+  show('view'); window.scrollTo(0, 0);
+  $('#vmeta').textContent = `${new Date(d.endedAt).toLocaleString('ko-KR')} 종료 · 종료 후 24시간 동안만 보관됩니다.`;
+  const { first, reason } = turnSummary(d.turn, PLAYER);
+  const t = $('#vturn'); t.replaceChildren(el('h2', null, `선공: ${first}`), el('p', 'sub', reason));
+  $('#vdecks').replaceChildren(
+    deckView(`${PLAYER[0]} 덱`, d.decks[0], 'player1.ydk'),
+    deckView(`${PLAYER[1]} 덱`, d.decks[1], 'player2.ydk'),
+  );
+}
+
+$('#vback').onclick = () => { history.replaceState(null, '', location.pathname + location.search); show('home'); };
+addEventListener('hashchange', () => {
+  const id = location.hash.slice(1);
+  if (ROOM_ID.test(id)) openRoom(id);
+  else if (!$('#view').hidden) show('home');
+});
+
 /* ---------- 시작 ---------- */
-if (session) connectRoom(); else show('home');
+if (session) connectRoom();
+else if (ROOM_ID.test(location.hash.slice(1))) openRoom(location.hash.slice(1));
+else show('home');
 </script>
 </body>
 </html>

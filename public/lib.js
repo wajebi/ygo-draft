@@ -25,3 +25,23 @@ export function downloadYdk(deck, cards, filename = 'draft.ydk') {
   a.click();
   URL.revokeObjectURL(url);
 }
+
+// 선·후공 결과 문구. turn = { first, by, chooser }, names = [좌석0 이름, 좌석1 이름]
+export function turnSummary(turn, names) {
+  const who = turn.chooser == null ? null : names[turn.chooser];
+  const reason = {
+    choice: `${who} 직접 선택`,
+    timeout: `${who} 선택 시간 초과 · 서버가 무작위로 결정`,
+    tie: '두 플레이어가 동시에 완료 · 서버가 무작위로 결정',
+    late: '두 플레이어 모두 제한 시간 초과 · 서버가 무작위로 결정',
+  }[turn.by];
+  return { first: names[turn.first], reason };
+}
+
+// 상대 시간 표기 (예: "12분 전")
+export function ago(ms) {
+  const m = Math.floor(Math.max(0, ms) / 60000);
+  if (m < 1) return '방금 전';
+  if (m < 60) return `${m}분 전`;
+  return `${Math.floor(m / 60)}시간 전`;
+}

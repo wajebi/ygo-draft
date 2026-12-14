@@ -10,10 +10,12 @@
   "durable_objects": {
     "bindings": [
       { "name": "MATCHMAKER", "class_name": "Matchmaker" },
-      { "name": "ROOM", "class_name": "Room" }
+      { "name": "ROOM", "class_name": "Room" },
+      { "name": "ARCHIVE", "class_name": "Archive" }
     ]
   },
   "migrations": [
-    { "tag": "v1", "new_sqlite_classes": ["Matchmaker", "Room"] }
+    { "tag": "v1", "new_sqlite_classes": ["Matchmaker", "Room"] },
+    { "tag": "v2", "new_sqlite_classes": ["Archive"] }
   ]
 }

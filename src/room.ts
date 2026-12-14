@@ -1,23 +1,41 @@
 import { DurableObject } from 'cloudflare:workers';
 import type { Env } from './env';
-import { ROUNDS, MAIN_ROUNDS, DRAFT_MS, dealPairs, randInt, buildDecks, type Pair, type Pick } from './draft';
+import {
+  ROUNDS, MAIN_ROUNDS, PACK_SIZE, PICKS_PER_ROUND, DRAFT_MS, TURN_CHOOSE_MS, ARCHIVE_TTL_MS,
+  dealPacks, randInt, randomPicks, parsePicks, buildDecks,
+  type Pack, type Picks, type Seat, type Turn, type TurnBy,
+} from './draft';
+
+const STATE_VERSION = 3;
 
 interface State {
-  phase: 'drafting' | 'done';
-  tokens: [string, string];      // 플레이어별 세션 토큰 (재접속 키)
-  deadline: number;              // 선택 마감 시각 (ms)
-  pairs: Pair[][];               // pairs[p][round] : p에게만 보여줄 카드 쌍
-  picks: (Pick | null)[][];      // picks[p][round] : 서버에만 존재, 종료 전엔 본인에게만 전달
+  v: number;
+  // drafting: 카드 선택 중 / choosing: 먼저 끝낸 플레이어가 선·후공 선택 중 / done: 종료
+  phase: 'drafting' | 'choosing' | 'done';
+  tokens: [string, string];                // 플레이어별 세션 토큰 (재접속 키)
+  deadline: number;                        // 드래프트 마감 시각 (ms)
+  packs: Pack[][];                         // packs[p][round] : p에게만 보여줄 카드 5장
+  picks: (Picks | null)[][];               // picks[p][round] : 서버에만 존재, 종료 전엔 본인에게만 전달
+  finishedAt: [number | null, number | null]; // 제한 시간 안에 모든 라운드를 마친 시각 (못 마쳤으면 null)
+  chooser: Seat | null;                    // 선·후공 선택권을 얻은 플레이어
+  chooseDeadline: number | null;           // 선·후공 선택 마감 시각
+  turn: Turn | null;                       // 최종 결과
+  endedAt: number | null;
 }
 
-const count = (a: (Pick | null)[]) => a.filter((x) => x !== null).length;
+const count = (a: (Picks | null)[]) => a.filter((x) => x !== null).length;
+const other = (p: number) => (1 - p) as Seat;
 
 export class Room extends DurableObject<Env> {
   private s: State | undefined;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
-    ctx.blockConcurrencyWhile(async () => { this.s = await ctx.storage.get<State>('s'); });
+    ctx.blockConcurrencyWhile(async () => {
+      const s = await ctx.storage.get<State>('s');
+      if (s?.v === STATE_VERSION) this.s = s;
+      else if (s) await ctx.storage.deleteAll(); // 규칙이 바뀌기 전의 방은 호환되지 않으므로 폐기
+    });
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'));
   }
 
@@ -26,8 +44,9 @@ export class Room extends DurableObject<Env> {
   // Matchmaker가 RPC로 호출
   async init(tokens: [string, string]) {
     this.s = {
-      phase: 'drafting', tokens, deadline: Date.now() + DRAFT_MS, pairs: dealPairs(),
+      v: STATE_VERSION, phase: 'drafting', tokens, deadline: Date.now() + DRAFT_MS, packs: dealPacks(),
       picks: [Array(ROUNDS).fill(null), Array(ROUNDS).fill(null)],
+      finishedAt: [null, null], chooser: null, chooseDeadline: null, turn: null, endedAt: null,
     };
     await this.save();
     await this.ctx.storage.setAlarm(this.s.deadline);
@@ -46,27 +65,101 @@ export class Room extends DurableObject<Env> {
     const [client, server] = Object.values(new WebSocketPair());
     this.ctx.acceptWebSocket(server, [String(p)]);
     server.send(JSON.stringify(this.snapshot(p)));
-    this.sendTo(1 - p, { type: 'presence', online: true });
+    this.sendTo(other(p), { type: 'presence', online: true });
     return new Response(null, { status: 101, webSocket: client });
   }
 
   async webSocketMessage(ws: WebSocket, raw: string | ArrayBuffer) {
     const s = this.s;
-    if (!s || s.phase !== 'drafting' || typeof raw !== 'string' || Date.now() > s.deadline) return;
-    const p = Number(this.ctx.getTags(ws)[0]);
+    if (!s || typeof raw !== 'string') return;
+    const now = Date.now(); // 선착순 판정을 위해 메시지 수신 직후의 시각을 사용
+    const p = Number(this.ctx.getTags(ws)[0]) as Seat;
 
     let m: any;
     try { m = JSON.parse(raw); } catch { return; }
-    if (m?.type !== 'pick' || !Number.isInteger(m.round) || m.round < 0 || m.round >= ROUNDS) return;
-    if (m.choice !== 0 && m.choice !== 1) return;
-    if (s.picks[p][m.round] !== null) return; // 한번 고르면 변경 불가
 
-    s.picks[p][m.round] = m.choice;
+    if (s.phase === 'drafting') await this.onPick(s, p, m, now);
+    else if (s.phase === 'choosing') await this.onTurn(s, p, m, now);
+  }
+
+  // ---- 1) 드래프트: 라운드마다 5장 중 3장 ----
+  private async onPick(s: State, p: Seat, m: any, now: number) {
+    if (now > s.deadline || m?.type !== 'pick') return;
+    if (m.round !== count(s.picks[p])) return; // 현재 라운드만 선택 가능 (순서 강제)
+    const choices = parsePicks(m.choices);
+    if (!choices) return;
+
+    const round: number = m.round;
+    s.picks[p][round] = choices;
+    const done = count(s.picks[p]);
+    if (done === ROUNDS) s.finishedAt[p] = now; // 제한 시간 안에 전부 마친 시각
     await this.save();
-    this.sendTo(p, { type: 'picked', round: m.round, choice: m.choice });
-    this.sendTo(1 - p, { type: 'progress', done: count(s.picks[p]) }); // 개수만 공개, 카드 정보 없음
 
-    if (s.picks.every((a) => count(a) === ROUNDS)) await this.finalize();
+    // 다음 팩은 이 시점에야 처음 본인에게만 전달된다. (선택 전에는 누구에게도 공개되지 않음)
+    const next = round + 1 < ROUNDS ? s.packs[p][round + 1] : null;
+    this.sendTo(p, { type: 'picked', round, choices, next });
+    this.sendTo(other(p), { type: 'progress', done }); // 개수만 공개, 카드 정보 없음
+
+    if (s.picks.every((a) => count(a) === ROUNDS)) await this.endDraft();
+  }
+
+  // 드래프트 종료 (둘 다 완료 or 마감 시각) -> 선·후공 결정 단계로
+  private async endDraft() {
+    const s = this.s!;
+    if (s.phase !== 'drafting') return;
+    for (const picks of s.picks)
+      for (let i = 0; i < ROUNDS; i++) if (picks[i] === null) picks[i] = randomPicks();
+
+    const [a, b] = s.finishedAt;
+    let chooser: Seat | null = null;
+    let reason: TurnBy = 'late'; // 둘 다 제한 시간 초과
+    if (a !== null && b !== null) {
+      if (a === b) reason = 'tie';       // 같은 시각
+      else chooser = a < b ? 0 : 1;      // 먼저 끝낸 쪽
+    } else if (a !== null) chooser = 0;  // 한쪽만 제한 시간 안에 끝냄
+    else if (b !== null) chooser = 1;
+
+    if (chooser === null) return this.finish(randInt(2) as Seat, reason, null);
+
+    s.phase = 'choosing';
+    s.chooser = chooser;
+    s.chooseDeadline = Date.now() + TURN_CHOOSE_MS;
+    await this.save();
+    await this.ctx.storage.setAlarm(s.chooseDeadline);
+    this.broadcastState();
+  }
+
+  // ---- 2) 선·후공: 먼저 끝낸 플레이어가 제한 시간 안에 선택 ----
+  private async onTurn(s: State, p: Seat, m: any, now: number) {
+    if (m?.type !== 'turn' || p !== s.chooser || typeof m.first !== 'boolean') return;
+    if (now > s.chooseDeadline!) return; // 시간 초과 -> alarm()이 무작위로 결정
+    await this.finish(m.first ? p : other(p), 'choice', p);
+  }
+
+  private async finish(first: Seat, by: TurnBy, chooser: Seat | null) {
+    const s = this.s!;
+    if (s.phase === 'done') return;
+    s.phase = 'done';
+    s.turn = { first, by, chooser: by === 'tie' || by === 'late' ? null : (chooser ?? s.chooser) };
+    s.endedAt = Date.now();
+    await this.save();
+    await this.ctx.storage.setAlarm(s.endedAt + ARCHIVE_TTL_MS); // 24시간 뒤 방 삭제
+    this.broadcastState();
+    await this.publish();
+  }
+
+  // 종료된 방의 결과를 공개 목록(Archive)에 등록
+  private async publish() {
+    const s = this.s!;
+    const decks = buildDecks(s.packs, s.picks as Picks[][]);
+    const preview = [0, 1].map((p) => s.picks[p][0]!.map((i) => s.packs[p][0][i])) as [number[], number[]];
+    try {
+      await this.env.ARCHIVE.get(this.env.ARCHIVE.idFromName('global')).add({
+        id: this.ctx.id.toString(), endedAt: s.endedAt!, decks, turn: s.turn!, preview,
+      });
+    } catch (e) {
+      console.error('archive add failed', e); // 등록 실패해도 대전 자체에는 영향 없음
+    }
   }
 
   async webSocketClose(ws: WebSocket, code: number, reason: string) {
@@ -77,43 +170,48 @@ export class Room extends DurableObject<Env> {
 
   private afterDisconnect(ws: WebSocket) {
     const p = Number(this.ctx.getTags(ws)[0]);
-    if (!this.isOnline(p)) this.sendTo(1 - p, { type: 'presence', online: false });
+    if (!this.isOnline(p)) this.sendTo(other(p), { type: 'presence', online: false });
   }
 
-  // 마감 시각 -> 미선택분 자동 선택 / 종료 24시간 후 -> 방 삭제
+  // 드래프트 마감 -> 선·후공 단계 / 선택 마감 -> 무작위 결정 / 종료 24시간 후 -> 방 삭제
   async alarm() {
-    if (!this.s) return;
-    if (this.s.phase === 'drafting') return this.finalize();
+    const s = this.s;
+    if (!s) return;
+    if (s.phase === 'drafting') return this.endDraft();
+    if (s.phase === 'choosing') return this.finish(randInt(2) as Seat, 'timeout', s.chooser);
     for (const ws of this.ctx.getWebSockets()) try { ws.close(1000, 'room expired'); } catch {}
     await this.ctx.storage.deleteAll();
     this.s = undefined;
   }
 
-  private async finalize() {
+  // 플레이어 p에게 보내도 되는 정보만 담는다. (상대 packs/picks는 절대 포함하지 않음)
+  private snapshot(p: Seat) {
     const s = this.s!;
-    if (s.phase === 'done') return;
-    for (const picks of s.picks)
-      for (let i = 0; i < ROUNDS; i++) if (picks[i] === null) picks[i] = randInt(2) as Pick;
-    s.phase = 'done';
-    await this.save();
-    await this.ctx.storage.setAlarm(Date.now() + 24 * 3600 * 1000);
-    for (const p of [0, 1]) this.sendTo(p, this.snapshot(p));
-  }
-
-  // 플레이어 p에게 보내도 되는 정보만 담는다. (상대 pairs/picks는 절대 포함하지 않음)
-  private snapshot(p: number) {
-    const s = this.s!;
+    const mine = count(s.picks[p]);
+    const revealed = s.phase === 'drafting' ? Math.min(mine + 1, ROUNDS) : ROUNDS; // 이미 고른 라운드 + 현재 라운드
     const snap: Record<string, unknown> = {
-      type: 'state', phase: s.phase, now: Date.now(), deadline: s.deadline, mainRounds: MAIN_ROUNDS,
-      pairs: s.pairs[p], picks: s.picks[p],
-      opponentOnline: this.isOnline(1 - p), opponentDone: count(s.picks[1 - p]),
+      type: 'state', phase: s.phase, now: Date.now(), deadline: s.deadline,
+      rounds: ROUNDS, mainRounds: MAIN_ROUNDS, packSize: PACK_SIZE, pickCount: PICKS_PER_ROUND,
+      packs: s.packs[p].slice(0, revealed), picks: s.picks[p],
+      opponentOnline: this.isOnline(other(p)), opponentDone: count(s.picks[other(p)]),
     };
+    if (s.phase !== 'drafting') {
+      // 드래프트가 끝난 뒤에는 두 덱이 공개된다. (선·후공 선택도 이 정보를 보고 한다)
+      const d = buildDecks(s.packs, s.picks as Picks[][]);
+      snap.result = { me: d[p], opponent: d[other(p)] };
+    }
+    if (s.phase === 'choosing') snap.choose = { byMe: s.chooser === p, deadline: s.chooseDeadline };
     if (s.phase === 'done') {
-      const d = buildDecks(s.pairs, s.picks as Pick[][]);
-      snap.result = { me: d[p], opponent: d[1 - p] };
+      const t = s.turn!;
+      snap.turn = {
+        firstIsMe: t.first === p, by: t.by,
+        chooserIsMe: t.chooser === null ? null : t.chooser === p,
+      };
     }
     return snap;
   }
+
+  private broadcastState() { for (const p of [0, 1] as const) this.sendTo(p, this.snapshot(p)); }
 
   private isOnline(p: number) {
     return this.ctx.getWebSockets(String(p)).some((w) => w.readyState === WebSocket.OPEN);
