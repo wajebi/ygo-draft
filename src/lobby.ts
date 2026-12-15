@@ -3,7 +3,7 @@ import type { Settings } from './draft';
 
 export const ROOM_NAME_MAX = 30;               // 방 이름 최대 글자 수
 export const WAIT_MAX_MS = 60 * 60 * 1000;     // 상대를 기다리는(또는 시작을 기다리는) 방의 최대 유지 시간
-export const WAIT_GRACE_MS = 90 * 1000;        // 대기 중 접속이 끊긴 뒤 방을 닫거나(방장) 자리를 비우기(상대)까지의 유예 시간
+export const WAIT_GRACE_MS = 90 * 1000;        // 대기 중 접속이 끊긴 뒤 방을 닫거나(방장; 로비에서는 상대에게 방장 권한 이양) 자리를 비우기(상대)까지의 유예 시간
 export const LOBBY_SLACK_MS = 60 * 1000;       // Room 쪽 만료보다 로비 기록을 조금 더 늦게 정리 (안전 여유)
 export const MAX_WAITING_ROOMS = 200;          // 동시에 열려 있는 대기 방 수 상한 (목록 도배 방지)
 export const LIST_LIMIT = 100;

@@ -12,7 +12,8 @@ import {
 //  2) 로비: '방 만들기' 방 목록 + "한 플레이어는 한 방에만" 규칙을 한곳에서 판정한다.
 //     (판정과 예약을 이 DO 하나에서 동기적으로 처리하므로 동시 입장에도 경합이 생기지 않는다.)
 //
-// 방 상태: waiting(방장만 있음, 설정 변경 가능) -> lobby(상대 입장, 방장의 시작 대기, 설정 고정) -> drafting.
+// 방 상태: waiting(방장만 있음, 설정 변경 가능) -> lobby(상대 입장, 상대의 준비 완료 + 방장의 시작 대기, 설정 고정) -> drafting.
+// lobby 에서 방장이 나가면 상대가 방장이 되어 waiting 으로 돌아간다. (transferHost)
 // rooms 테이블에는 '아직 끝나지 않은 방'만 존재한다. 드래프트가 끝나거나 방이 닫히면 Room이 releaseRoom()을 호출해 지운다.
 // 호출이 유실돼도 expires_at 이 지나면 자동으로 없는 것으로 취급/삭제된다.
 
@@ -242,6 +243,15 @@ export class Matchmaker extends DurableObject<Env> {
     this.run(
       "UPDATE rooms SET guest = NULL, status = 'waiting', expires_at = ? WHERE id = ? AND status = 'lobby'",
       Date.now() + WAIT_MAX_MS + LOBBY_SLACK_MS, roomId,
+    );
+  }
+
+  // Room이 호출: 로비에서 방장이 나가 상대가 방장이 됐다 -> 방장 ID 를 맞바꾸고 다시 상대를 기다리는 방으로.
+  // 비공개 방이면 새 초대 키로 바꾼다. (host = guest 는 한 UPDATE 안에서 갱신 전 값을 쓰므로 안전하다)
+  transferHost(roomId: string, inviteKey: string | null) {
+    this.run(
+      "UPDATE rooms SET host = guest, guest = NULL, status = 'waiting', invite_key = ?, expires_at = ? WHERE id = ? AND status = 'lobby' AND guest IS NOT NULL",
+      inviteKey, Date.now() + WAIT_MAX_MS + LOBBY_SLACK_MS, roomId,
     );
   }
 

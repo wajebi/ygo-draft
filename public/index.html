@@ -114,6 +114,13 @@ h2{grid-column:1/-1;font-size:1.05rem;border-bottom:1px solid var(--line);paddin
 .chat .chead .grow{flex:1}
 .chat .btn{padding:4px 12px}
 .slot{max-width:720px;margin:0 auto;text-align:left}
+.notice{border-left:4px solid var(--hlb);background:var(--hl);border-radius:6px;padding:8px 12px;margin:10px auto;max-width:520px;text-align:left}
+#cbanner{margin-left:0;max-width:460px}
+.hist{display:flex;flex-direction:column;gap:8px;margin:8px 0 32px}
+.hrow{display:flex;gap:8px 12px;flex-wrap:wrap;align-items:center;justify-content:space-between;padding:8px 12px;border:1px solid var(--line);border-radius:8px;background:var(--card)}
+.hmain{min-width:200px;flex:1}
+.hbtns{display:flex;gap:6px;flex-wrap:wrap}
+.hrow .btn{padding:3px 12px;font-size:.85rem}
 </style>
 </head>
 <body>
@@ -125,7 +132,7 @@ h2{grid-column:1/-1;font-size:1.05rem;border-bottom:1px solid var(--line);paddin
       <p class="rules">기본 규칙: 라운드마다 제시되는 카드 5장 중 3장을 고릅니다. 고르지 않은 2장은 상대 덱으로 갑니다.<br>
          메인 덱 8라운드 → 엑스트라 덱 3라운드 (메인 40장 / 엑스트라 15장) · 제한 시간 5분<br>
          상대보다 먼저 끝내면 선공/후공을 직접 정할 수 있습니다.<br>
-         <b>방 만들기</b>에서는 카드 수 · 진행 횟수 · 순서 · 제한 시간을 방장이 바꿀 수 있어요. (무작위 매칭은 기본 규칙)</p>
+         <b>방 만들기</b>에서는 카드 수 · 진행 횟수 · 순서 · 제한 시간을 방장이 바꿀 수 있고, 정한 규칙은 링크로 공유할 수 있어요. (무작위 매칭은 기본 규칙)</p>
       <div class="modes">
         <div class="mode">
           <h3>무작위 매칭</h3>
@@ -134,7 +141,7 @@ h2{grid-column:1/-1;font-size:1.05rem;border-bottom:1px solid var(--line);paddin
         </div>
         <div class="mode">
           <h3>방 만들기</h3>
-          <p class="sub">규칙을 정해 방을 만들고, 상대가 들어오면 직접 시작합니다.</p>
+          <p class="sub">규칙을 정해 방을 만들고, 상대가 들어와 “준비 완료”를 누르면 직접 시작합니다.</p>
           <button id="mkroom" class="btn">방 만들기</button>
         </div>
       </div>
@@ -145,11 +152,15 @@ h2{grid-column:1/-1;font-size:1.05rem;border-bottom:1px solid var(--line);paddin
     <h2>최근 종료된 방 <span class="sub">(24시간 동안 보관 · 클릭하면 양쪽 덱과 선후공을 볼 수 있어요)</span></h2>
     <div class="bar"><button id="reload" class="btn ghost">새로고침</button><span id="roomsmsg" class="sub"></span></div>
     <div id="rooms" class="rooms"></div>
+    <h2>내 드래프트 기록 <span class="sub">(이 브라우저에만 저장 · 최근 50개)</span></h2>
+    <div class="bar"><span id="hsum" class="sub"></span><button id="hclear" class="btn ghost" type="button" hidden>기록 지우기</button></div>
+    <div id="hlist" class="hist"></div>
   </section>
 
   <section id="create" hidden>
     <div class="bar"><button id="cback" class="btn ghost">← 돌아가기</button></div>
     <h1>방 만들기</h1>
+    <div id="cbanner" class="notice" hidden></div>
     <form id="cform" class="form">
       <label class="f">방 이름
         <input id="cname" type="text" maxlength="30" required autocomplete="off" placeholder="예: 초보 환영방">
@@ -168,7 +179,8 @@ h2{grid-column:1/-1;font-size:1.05rem;border-bottom:1px solid var(--line);paddin
         <div id="cset" class="sform"></div>
         <div id="cserr" class="serr"></div>
       </fieldset>
-      <div class="bar"><button id="cgo" class="btn" type="submit">방 만들기</button></div>
+      <div class="bar"><button id="cgo" class="btn" type="submit">방 만들기</button><button id="cshare" class="btn ghost" type="button">이 규칙 링크 복사</button></div>
+      <div class="sub" style="margin-top:-6px">“이 규칙 링크”를 받은 사람은 같은 규칙이 채워진 방 만들기 화면이 열려요. (방 이름을 적었다면 함께 담깁니다)</div>
     </form>
   </section>
 
@@ -184,11 +196,16 @@ h2{grid-column:1/-1;font-size:1.05rem;border-bottom:1px solid var(--line);paddin
 
   <section id="wait" class="center" hidden>
     <h1 id="wname"></h1>
+    <p id="wnotice" class="notice" hidden></p>
     <p><span id="wvis" class="badge"></span></p>
-    <p><span class="spin"></span>상대가 입장하기를 기다리는 중입니다.<br><span class="sub">상대가 입장해도 바로 시작되지 않아요. 방장이 <b>드래프트 시작</b>을 눌러야 시작됩니다.</span></p>
+    <p><span class="spin"></span>상대가 입장하기를 기다리는 중입니다.<br><span class="sub">상대가 입장해도 바로 시작되지 않아요. 상대가 <b>준비 완료</b>를 누르면 방장이 <b>드래프트 시작</b>을 눌러 시작합니다.</span></p>
     <div class="invite">
       <div id="winvlabel" class="sub"></div>
       <div class="cin"><input id="wlink" readonly aria-label="초대 링크"><button id="wcopy" class="btn" type="button">링크 복사</button></div>
+    </div>
+    <div class="invite">
+      <div class="sub">이 방의 규칙만 담은 링크예요. 받은 사람이 같은 규칙으로 <b>자기 방</b>을 만들 수 있습니다. (방 입장 링크가 아닙니다)</div>
+      <div class="cin"><input id="wrules" readonly aria-label="규칙 공유 링크"><button id="wrcopy" class="btn ghost" type="button">규칙 링크 복사</button></div>
     </div>
     <h2 style="text-align:left;max-width:520px;margin:20px auto 4px">방 조건</h2>
     <p class="sub" style="max-width:520px;margin:0 auto;text-align:left">상대가 입장하기 전까지만 바꿀 수 있습니다. 입장한 뒤에는 조건이 고정돼요.</p>
@@ -201,12 +218,14 @@ h2{grid-column:1/-1;font-size:1.05rem;border-bottom:1px solid var(--line);paddin
 
   <section id="lobby" class="center" hidden>
     <h1 id="lname"></h1>
-    <p><span id="lvis" class="badge"></span> <span id="lpres" class="badge"></span></p>
+    <p><span id="lvis" class="badge"></span> <span id="lpres" class="badge"></span> <span id="lrdy" class="badge"></span></p>
     <p id="lmsg"></p>
     <div id="lset"></div>
     <div class="bar" style="justify-content:center">
+      <button id="lready" class="btn" type="button" hidden>준비 완료</button>
       <button id="lstart" class="btn" type="button" hidden>드래프트 시작</button>
-      <button id="lleave" class="btn ghost" type="button"></button>
+      <button id="lshare" class="btn ghost" type="button">규칙 링크 복사</button>
+      <button id="lleave" class="btn ghost" type="button">방 나가기</button>
     </div>
     <div id="slot-lobby" class="slot">
       <div id="chat" class="chat">
@@ -253,6 +272,7 @@ h2{grid-column:1/-1;font-size:1.05rem;border-bottom:1px solid var(--line);paddin
   <section id="result" hidden>
     <h1 id="rtitle">드래프트 완료</h1>
     <div id="turnbox" class="turnbox"></div>
+    <p id="hnote" class="sub" hidden>이 드래프트는 이 브라우저의 “내 드래프트 기록”에 저장됐어요. (메인 화면 아래쪽에서 확인하고 덱을 .ydk 로 다시 받을 수 있어요)</p>
     <div id="slot-result" class="slot"></div>
     <div id="res"></div>
     <button id="again" class="btn ghost">방 나가기</button>
@@ -273,7 +293,7 @@ import { imageUrl, downloadYdk, turnSummary, ago } from './lib.js';
 const $ = (s) => document.querySelector(s);
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
 const SECTIONS = ['home', 'create', 'invite', 'wait', 'lobby', 'queue', 'draft', 'result', 'view'];
-const show = (id) => { SECTIONS.forEach((x) => ($('#' + x).hidden = x !== id)); if (id === 'home') { loadArchive(); loadOpenRooms(); } };
+const show = (id) => { SECTIONS.forEach((x) => ($('#' + x).hidden = x !== id)); if (id === 'home') { loadArchive(); loadOpenRooms(); renderHistory(); } };
 const wsUrl = (p) => `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}${p}`;
 const loadSession = () => { try { return JSON.parse(localStorage.getItem('ygo-session')); } catch { return null; } };
 const ROOM_ID = /^[0-9a-f]{64}$/;
@@ -289,6 +309,66 @@ function getPlayerId() {
     return v;
   } catch { return (memPlayerId ??= crypto.randomUUID()); }
 }
+
+/* ---------- 내 드래프트 기록: 이 브라우저의 localStorage 에만 저장한다 (서버로 보내지 않는다) ---------- */
+// 드래프트가 끝날 때(phase = done) 한 번 기록한다. (승/패는 기록하지 않는다)
+const HKEY = 'ygo-history', HMAX = 50, DAY_MS = 24 * 3600 * 1000;
+const okDeck = (d) => d && ['main', 'extra'].every((k) => Array.isArray(d[k]) && d[k].every((x) => Number.isInteger(x)));
+function loadHistory() {
+  try {
+    const a = JSON.parse(localStorage.getItem(HKEY));
+    return Array.isArray(a) ? a.filter((e) => e && ROOM_ID.test(e.id) && Number.isFinite(e.at) && okDeck(e.deck)) : [];
+  } catch { return []; }
+}
+function saveHistory(a) { try { localStorage.setItem(HKEY, JSON.stringify(a.slice(0, HMAX))); } catch {} }
+
+function recordHistory() {
+  if (S?.phase !== 'done' || !S.result || !S.turn || !session?.roomId) return;
+  const a = loadHistory();
+  if (a.some((e) => e.id === session.roomId)) return; // 재접속할 때마다 중복 기록하지 않는다
+  const st = S.settings;
+  a.unshift({
+    id: session.roomId, at: S.now, name: S.roomName ?? '', first: !!S.turn.firstIsMe, deck: S.result.me,
+    rules: { packSize: st.packSize, pickCount: st.pickCount, mainRounds: st.mainRounds, extraRounds: st.extraRounds, order: st.order, timeMin: st.timeMin },
+  });
+  saveHistory(a);
+}
+
+function ruleText(r) {
+  if (!r) return '';
+  const D = CFG?.defaults;
+  if (D && ['packSize', 'pickCount', 'mainRounds', 'extraRounds', 'order', 'timeMin'].every((k) => r[k] === D[k])) return '기본 규칙';
+  return `${r.packSize}장 중 ${r.pickCount}장 · 메인 ${r.mainRounds}회 · 엑스트라 ${r.extraRounds}회 · ${ORDER[r.order] ?? ''} · ${r.timeMin}분`;
+}
+
+function renderHistory() {
+  if (!CFG) getCfg().then((c) => { if (c) renderHistory(); }); // '기본 규칙' 표시는 서버 설정이 있어야 판단할 수 있다. 도착하면 다시 그린다.
+  const list = loadHistory(), box = $('#hlist');
+  box.replaceChildren();
+  $('#hclear').hidden = !list.length;
+  $('#hsum').textContent = list.length ? `드래프트 ${list.length}회` : '아직 기록이 없습니다. 드래프트를 마치면 여기에 쌓여요.';
+  for (const e of list) {
+    const row = el('div', 'hrow'), main = el('div', 'hmain'), btns = el('div', 'hbtns');
+    const when = new Date(e.at).toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+    main.append(
+      el('b', null, e.name ? String(e.name) : '무작위 매칭'),
+      el('div', 'sub', `${when} · ${e.first ? '내가 선공' : '내가 후공'} · 메인 ${e.deck.main.length}장 / 엑스트라 ${e.deck.extra.length}장`),
+      el('div', 'sub', ruleText(e.rules)),
+    );
+    if (Date.now() - e.at < DAY_MS) { // 종료된 방 목록의 보관 기간(24시간) 안에서만
+      const v = el('button', 'btn ghost', '덱 보기'); v.type = 'button'; v.onclick = () => { location.hash = e.id; }; btns.append(v);
+    }
+    const y = el('button', 'btn ghost', '.ydk'); y.type = 'button';
+    y.onclick = async () => { await cardsReady; downloadYdk(e.deck, cards, `draft-${new Date(e.at).toISOString().slice(0, 10)}.ydk`); };
+    btns.append(y);
+    row.append(main, btns); box.append(row);
+  }
+}
+$('#hclear').onclick = () => {
+  if (!confirm('이 브라우저에 저장된 드래프트 기록을 모두 지울까요?\n(서버에는 기록이 없어 되돌릴 수 없어요.)')) return;
+  try { localStorage.removeItem(HKEY); } catch {}
+  renderHistory();
+};
 
 // 서버 JSON API 호출. 실패해도 예외 대신 { ok:false, code } 로 돌려준다.
 async function api(path, body) {
@@ -326,7 +406,7 @@ const DEFAULT_HINT = '카드를 눌러 내용을 확인하고, 마음에 드는 
 
 let cards = {};
 const cardsReady = fetch('/cards.json').then((r) => r.json()).then((j) => (cards = j));
-let session = loadSession(), S = null, ws = null, retry = 0, busy = false;
+let session = loadSession(), S = null, ws = null, retry = 0, busy = false, hostNotice = ''; // hostNotice: 방장 권한을 넘겨받았을 때 대기실에 보여 줄 안내
 const sel = new Set(); // 현재 라운드에서 선택 중인 카드 인덱스
 
 /* ---------- 방 조건 (기본값·상·하한은 서버가 내려 준다. 검증은 서버가 항상 다시 한다) ---------- */
@@ -422,9 +502,8 @@ function settingsForm(root, init, onChange) {
     v.packSize = clamp(v.packSize, L.packMin, L.packMax, D.packSize);
     const mx = CFG.maxRounds[v.packSize];
     v.pickCount = clamp(v.pickCount, 1, v.packSize - 1, Math.min(D.pickCount, v.packSize - 1));
-    v.mainRounds = clamp(v.mainRounds, 0, mx.main, Math.min(D.mainRounds, mx.main));
+    v.mainRounds = clamp(v.mainRounds, mx.minMain, mx.main, Math.max(mx.minMain, Math.min(D.mainRounds, mx.main)));
     v.extraRounds = clamp(v.extraRounds, 0, mx.extra, Math.min(D.extraRounds, mx.extra));
-    if (v.mainRounds + v.extraRounds < 1) v.mainRounds = 1;
     v.timeMin = clamp(v.timeMin, L.timeMin, L.timeMax, D.timeMin);
     write(v); refresh();
   };
@@ -436,15 +515,14 @@ function settingsForm(root, init, onChange) {
     const mx = nOk ? CFG.maxRounds[v.packSize] : null;
     if (!nOk) errs.packSize = `${L.packMin}~${L.packMax}장으로 입력해 주세요.`;
     if (!int(v.pickCount) || !nOk || v.pickCount < 1 || v.pickCount >= v.packSize) errs.pickCount = nOk ? `1~${v.packSize - 1}장으로 입력해 주세요. (제시된 카드 수보다 적어야 해요)` : '제시되는 카드 수를 먼저 정해 주세요.';
-    if (!int(v.mainRounds) || !nOk || v.mainRounds < 0 || v.mainRounds > mx.main) errs.mainRounds = nOk ? `0~${mx.main}회로 입력해 주세요. (메인 덱은 ${L.mainDeck}장을 넘을 수 없어요)` : '제시되는 카드 수를 먼저 정해 주세요.';
+    if (!int(v.mainRounds) || !nOk || v.mainRounds < mx.minMain || v.mainRounds > mx.main) errs.mainRounds = nOk ? `${mx.minMain}~${mx.main}회로 입력해 주세요. (메인 덱은 ${L.mainDeckMin}~${L.mainDeck}장이어야 해요)` : '제시되는 카드 수를 먼저 정해 주세요.';
     if (!int(v.extraRounds) || !nOk || v.extraRounds < 0 || v.extraRounds > mx.extra) errs.extraRounds = nOk ? `0~${mx.extra}회로 입력해 주세요. (엑스트라 덱은 ${L.extraDeck}장을 넘을 수 없어요)` : '제시되는 카드 수를 먼저 정해 주세요.';
-    if (!errs.mainRounds && !errs.extraRounds && v.mainRounds + v.extraRounds < 1) errs.mainRounds = '메인과 엑스트라 중 적어도 한 번은 진행해야 해요.';
     if (!int(v.timeMin) || v.timeMin < L.timeMin || v.timeMin > L.timeMax) errs.timeMin = `${L.timeMin}~${L.timeMax}분으로 입력해 주세요.`;
 
     const hint = {
       packSize: `${L.packMin}~${L.packMax}장`,
       pickCount: nOk && int(v.pickCount) ? `1~${v.packSize - 1}장 · 고르지 않은 ${v.packSize - v.pickCount}장은 상대 덱으로 갑니다.` : '',
-      mainRounds: nOk && int(v.mainRounds) ? `0~${mx.main}회 · 메인 덱 ${v.mainRounds * v.packSize}장 (최대 ${L.mainDeck}장)` : '',
+      mainRounds: nOk && int(v.mainRounds) ? `${mx.minMain}~${mx.main}회 · 메인 덱 ${v.mainRounds * v.packSize}장 (${L.mainDeckMin}~${L.mainDeck}장)` : '',
       extraRounds: nOk && int(v.extraRounds) ? `0~${mx.extra}회 · 엑스트라 덱 ${v.extraRounds * v.packSize}장 (최대 ${L.extraDeck}장)` : '',
       order: '메인/엑스트라 라운드를 어떤 순서로 진행할지 정합니다. 무작위는 시작할 때 서버가 섞습니다.',
       timeMin: `${L.timeMin}~${L.timeMax}분`,
@@ -497,6 +575,8 @@ async function connectRoom() {
   w.onclose = (ev) => {
     if (w !== ws) return;
     if (ev.code === 4000) { alert('다른 탭/창에서 접속하여 이 연결이 종료되었습니다.'); return; }
+    if (ev.code === 4001) { retry = 0; connectRoom(); return; } // 방장 권한을 넘겨받았다: 새 좌석으로 같은 토큰으로 다시 접속
+    if (ev.code === 4403 || ev.code === 4404) { endSession(); alert('이 방에 더 이상 접속할 수 없습니다. 방이 닫혔거나 방장 권한이 넘어갔을 수 있어요.'); return; }
     if (ev.code === 1000) return;
     if (!S && retry >= 2) { endSession(); alert('진행 중인 드래프트를 찾을 수 없습니다.'); return; }
     $('#conn').hidden = false;
@@ -507,7 +587,7 @@ setInterval(() => ws?.readyState === 1 && ws.send('ping'), 25000);
 
 function endSession() {
   localStorage.removeItem('ygo-session');
-  session = S = null; sel.clear(); busy = false; unread = 0; ws?.close(); ws = null;
+  session = S = null; sel.clear(); busy = false; unread = 0; hostNotice = ''; ws?.close(); ws = null;
   $('#conn').hidden = true; $('#cancel').hidden = false; show('home');
 }
 
@@ -518,18 +598,28 @@ function handle(m) {
     if (m.reason === 'expired') alert(phase === 'lobby' ? '시간이 지나 방이 닫혔습니다.' : '상대가 오지 않아 방이 닫혔습니다.');
     else if (m.reason === 'closed' && wasGuest) alert('방장이 방을 닫았습니다.');
     else if (m.reason === 'idle') alert('오랫동안 접속하지 않아 방에서 나가게 되었습니다.');
+    else if (m.reason === 'handover') alert('접속이 오래 끊겨 방장 권한이 상대에게 넘어갔습니다.');
     return;
   }
   if (m.type === 'error') {
     if (m.code === 'bad_settings') { alert(ERR.bad_settings); if (S) render(); }
     else if (m.code === 'guest_offline') alert('상대가 접속 중일 때만 시작할 수 있어요.');
-    busy = false; return;
+    else if (m.code === 'not_ready') alert('상대가 “준비 완료”를 눌러야 시작할 수 있어요.');
+    busy = false; if (S?.phase === 'lobby') updateLobbyBar(); return;
   }
   if (m.type === 'state') {
     S = { ...m, chat: m.chat ?? [], kinds: m.kinds ?? [], offset: m.now - Date.now() };
-    sel.clear(); busy = false; if (S.phase !== 'drafting') unread = 0; render();
+    sel.clear(); busy = false; if (S.phase !== 'drafting') unread = 0;
+    if (S.phase !== 'waiting') hostNotice = '';
+    recordHistory(); render();
   }
   else if (!S) return;
+  else if (m.type === 'ready') { S.guestReady = !!m.ready; if (S.phase === 'lobby') updateLobbyBar(); }
+  else if (m.type === 'promoted') { // 로비에서 방장이 나가 내가 방장이 됐다. 곧 연결이 닫히고(4001) 새 좌석으로 다시 접속한다.
+    const why = m.reason === 'idle' ? '방장의 접속이 오래 끊겨' : '방장이 방을 나가';
+    hostNotice = `${why} 당신이 새 방장이 되었어요. 방은 다시 대기 상태로 돌아갔고, 조건을 바꾸거나 새 상대를 초대할 수 있어요.`
+      + (S.room && !S.room.isPublic ? ' 비공개 방이라 초대 링크가 새로 만들어졌어요. 아래 링크를 사용하세요.' : '');
+  }
   else if (m.type === 'picked') {
     S.picks[m.round] = m.choices;
     if (m.next) { S.packs[m.round + 1] = m.next; S.kinds[m.round + 1] = m.nextKind; } // 다음 팩은 확정 후에야 도착
@@ -703,7 +793,7 @@ function renderResult() {
   show('result');
   const choosing = S.phase === 'choosing';
   $('#rtitle').textContent = choosing ? '드래프트 종료' : '드래프트 완료';
-  $('#again').hidden = choosing;
+  $('#again').hidden = choosing; $('#hnote').hidden = choosing;
   renderTurn(); mountChat('slot-result'); renderChat(); applyChat(); updateHeader();
   $('#res').replaceChildren(deckView('내 덱', S.result.me, 'my-deck.ydk'), deckView('상대 덱', S.result.opponent, 'opponent-deck.ydk'));
 }
@@ -884,13 +974,57 @@ async function joinRoom(id, key) {
 
 /* ---------- 방 만들기 ---------- */
 let createForm = null;
-$('#mkroom').onclick = async () => {
-  if (!(await getCfg())) { alert(ERR.network); return; }
+
+/* ---------- 조건 공유 링크 (#rules/<카드수>.<고를수>.<메인>.<엑스트라>.<순서 m|e|r>.<분>[/<방 이름>]) ---------- */
+// 링크에는 규칙(과 선택적으로 방 이름)만 담긴다. 공개 여부·초대 키·방 ID 는 담기지 않으며, 링크로는 방이 만들어지지 않는다.
+// (받은 사람이 방 만들기 화면에서 확인하고 직접 만든다. 값이 규칙에 어긋나도 서버가 다시 검사한다.)
+const ORD_CODE = { main: 'm', extra: 'e', random: 'r' }, CODE_ORD = { m: 'main', e: 'extra', r: 'random' };
+const rulesLink = (st, name) => `${location.origin}${location.pathname}#rules/`
+  + [st.packSize, st.pickCount, st.mainRounds, st.extraRounds, ORD_CODE[st.order], st.timeMin].join('.')
+  + (name ? '/' + encodeURIComponent(name) : '');
+function parseRules() {
+  const m = location.hash.match(/^#rules\/(\d{1,2})\.(\d{1,2})\.(\d{1,2})\.(\d{1,2})\.([mer])\.(\d{1,2})(?:\/(.{0,2000}))?$/); // 이름은 퍼센트 인코딩 상태라 길다(한글 9자/글자). 너무 길면 이름만 30자로 자르고 규칙은 살린다
+  if (!m) return null;
+  let name = '';
+  if (m[7]) {
+    try { name = [...decodeURIComponent(m[7]).replace(/[\u0000-\u001f\u007f\u200b-\u200f\u2028-\u202e\u2060\ufeff]/g, ' ').replace(/\s+/g, ' ').trim()].slice(0, 30).join('').trim(); } catch {}
+  }
+  return { settings: { packSize: +m[1], pickCount: +m[2], mainRounds: +m[3], extraRounds: +m[4], order: CODE_ORD[m[5]], timeMin: +m[6] }, name };
+}
+
+async function copyText(text, btn) {
+  const label = btn.textContent;
+  try { await navigator.clipboard.writeText(text); }
+  catch { const t = el('textarea'); t.value = text; document.body.append(t); t.select(); try { document.execCommand('copy'); } catch {} t.remove(); }
+  btn.textContent = '복사됨'; setTimeout(() => (btn.textContent = label), 1500);
+}
+
+// 방 만들기 화면. preset = parseRules() 결과(공유 링크로 열었을 때)
+async function showCreate(preset) {
+  if (!(await getCfg())) { alert(ERR.network); if (preset) clearHash(); show('home'); return; }
   show('create');
-  createForm = settingsForm($('#cset'), CFG.defaults, (v, ok, msg) => { $('#cserr').textContent = ok ? '' : msg; $('#cgo').disabled = !ok; });
+  const make = (init) => settingsForm($('#cset'), init, (v, ok, msg) => { $('#cserr').textContent = ok ? '' : msg; $('#cgo').disabled = !ok; $('#cshare').disabled = !ok; });
+  let form = make(preset?.settings ?? CFG.defaults), note = '';
+  if (preset) {
+    if (form.valid()) note = '공유 링크의 규칙을 불러왔어요. 기본 규칙과 다른 항목은 강조되어 보입니다. 방 이름과 공개 설정을 정하고 방을 만들어 보세요.';
+    else { form = make(CFG.defaults); note = '링크에 담긴 규칙이 현재 규칙 범위에 맞지 않아 기본 규칙으로 채웠어요.'; }
+  }
+  createForm = form;
+  $('#cbanner').hidden = !note; $('#cbanner').textContent = note;
+  if (preset?.name) $('#cname').value = preset.name;
   $('#cname').focus();
-};
-$('#cback').onclick = () => show('home');
+}
+
+async function openRules(rl) {
+  if (!$('#draft').hidden || !$('#queue').hidden || !$('#wait').hidden || !$('#lobby').hidden) { // 이미 방에 있을 때는 열지 않는다
+    clearHash(); alert('이미 참여 중인 방이 있어 규칙 링크를 열 수 없습니다. 방에서 나간 뒤 링크를 다시 열어 주세요.'); return;
+  }
+  await showCreate(rl);
+}
+
+$('#mkroom').onclick = () => showCreate(parseRules());
+$('#cback').onclick = () => { if (parseRules()) clearHash(); show('home'); };
+$('#cshare').onclick = () => { if (createForm?.valid()) copyText(rulesLink(createForm.get(), $('#cname').value.trim()), $('#cshare')); };
 $('#cform').onsubmit = async (e) => {
   e.preventDefault();
   const name = $('#cname').value.trim();
@@ -916,6 +1050,8 @@ function renderWaiting() {
     ? '공개 방이라 메인 페이지 목록에서도 입장할 수 있어요. 링크로 직접 초대할 수도 있습니다.'
     : '비공개 방입니다. 이 링크를 받은 사람만 입장할 수 있어요. 링크가 유출되지 않게 주의하세요.';
   $('#wcopy').textContent = '링크 복사';
+  $('#wrules').value = rulesLink(S.settings);
+  const nt = $('#wnotice'); nt.hidden = !hostNotice; nt.textContent = hostNotice;
 
   const saved = S.settings, same = (a, b) => ['packSize', 'pickCount', 'mainRounds', 'extraRounds', 'order', 'timeMin'].every((k) => a[k] === b[k]);
   const sync = (cur, ok, msg) => {
@@ -937,6 +1073,8 @@ $('#wcopy').onclick = async () => {
   $('#wcopy').textContent = '복사됨';
 };
 $('#wlink').onfocus = (e) => e.target.select();
+$('#wrules').onfocus = (e) => e.target.select();
+$('#wrcopy').onclick = () => copyText($('#wrules').value, $('#wrcopy'));
 $('#wclose').onclick = () => {
   if (ws?.readyState === 1 && confirm('방을 닫을까요?')) ws.send(JSON.stringify({ type: 'leave' }));
 };
@@ -944,28 +1082,49 @@ $('#wclose').onclick = () => {
 /* ---------- 로비 (상대가 입장한 뒤 ~ 방장이 시작할 때까지) ---------- */
 function renderLobby() {
   show('lobby');
-  const host = S.seat === 0, { name, isPublic } = S.room;
+  const { name, isPublic } = S.room;
   $('#lname').textContent = name;
   const v = $('#lvis'); v.textContent = isPublic ? '공개 방' : '🔒 비공개 방'; v.className = 'badge' + (isPublic ? '' : ' priv');
-  const pres = $('#lpres'); pres.textContent = S.opponentOnline ? (host ? '상대 접속 중' : '방장 접속 중') : (host ? '⚠ 상대 접속 끊김' : '⚠ 방장 접속 끊김');
-  pres.className = 'badge' + (S.opponentOnline ? '' : ' off');
-  $('#lmsg').textContent = host
-    ? '상대가 입장했습니다. 조건을 확인하고 준비가 되면 시작하세요. 이제 조건은 바꿀 수 없어요.'
-    : '방장이 시작하면 드래프트가 시작됩니다. 아래 조건을 확인해 주세요. 마음에 들지 않으면 방을 나갈 수 있어요.';
   $('#lset').replaceChildren(settingsView(S.settings));
-  const start = $('#lstart');
-  start.hidden = !host; start.disabled = !S.opponentOnline;
-  start.title = S.opponentOnline ? '' : '상대가 접속 중일 때만 시작할 수 있어요.';
-  $('#lleave').textContent = host ? '방 닫기' : '방 나가기';
   mountChat('slot-lobby'); renderChat(); applyChat(); updateHeader();
+  updateLobbyBar();
 }
+
+// 로비에서 자주 바뀌는 부분(접속·준비 상태, 안내 문구, 버튼). 준비 상태가 바뀔 때는 채팅·조건 표시를 다시 그리지 않고 이것만 갱신한다.
+function updateLobbyBar() {
+  const host = S.seat === 0, on = S.opponentOnline, ready = !!S.guestReady;
+  const pres = $('#lpres'); pres.textContent = on ? (host ? '상대 접속 중' : '방장 접속 중') : (host ? '⚠ 상대 접속 끊김' : '⚠ 방장 접속 끊김');
+  pres.className = 'badge' + (on ? '' : ' off');
+  const rdy = $('#lrdy');
+  rdy.textContent = host ? (ready ? '✔ 상대 준비 완료' : '상대 준비 중') : (ready ? '✔ 준비 완료' : '준비 전');
+  rdy.className = 'badge' + (ready ? '' : ' mut');
+  $('#lmsg').textContent = host
+    ? (ready ? '상대가 준비를 마쳤습니다. 시작하면 드래프트가 바로 시작돼요. (조건은 이미 고정되어 바꿀 수 없어요.)'
+             : '상대가 입장했습니다. 상대가 조건을 확인하고 “준비 완료”를 누르면 시작할 수 있어요. (조건은 이미 고정되어 바꿀 수 없어요.)')
+    : !on ? '방장의 접속이 끊겼습니다. 약 90초 안에 돌아오지 않으면 당신이 방장이 됩니다.'
+    : ready ? '준비 완료! 방장이 시작하기를 기다리는 중이에요. 마음이 바뀌면 “준비 취소”를 누르세요.'
+            : '아래 조건을 확인하고, 괜찮다면 “준비 완료”를 눌러 주세요. 마음에 들지 않으면 방을 나갈 수 있어요.';
+  const rb = $('#lready');
+  rb.hidden = host; rb.textContent = ready ? '준비 취소' : '준비 완료'; rb.className = 'btn' + (ready ? ' ghost' : '');
+  const start = $('#lstart');
+  start.hidden = !host; start.disabled = !(on && ready);
+  start.title = !on ? '상대가 접속 중일 때만 시작할 수 있어요.' : !ready ? '상대가 “준비 완료”를 눌러야 시작할 수 있어요.' : '';
+}
+$('#lready').onclick = () => {
+  if (S?.seat !== 1 || S.phase !== 'lobby' || ws?.readyState !== 1) return;
+  ws.send(JSON.stringify({ type: 'ready', ready: !S.guestReady }));
+};
 $('#lstart').onclick = () => {
-  if (S?.seat !== 0 || !S.opponentOnline || ws?.readyState !== 1) return;
+  if (S?.seat !== 0 || !S.opponentOnline || !S.guestReady || ws?.readyState !== 1) return;
   $('#lstart').disabled = true; ws.send(JSON.stringify({ type: 'start' }));
 };
+$('#lshare').onclick = () => { if (S?.settings) copyText(rulesLink(S.settings), $('#lshare')); };
 $('#lleave').onclick = () => {
   const host = S?.seat === 0;
-  if (!confirm(host ? '방을 닫을까요? 입장한 상대도 함께 나가게 됩니다.' : '방에서 나갈까요?')) return;
+  const msg = !host ? '방에서 나갈까요?'
+    : S.opponentOnline ? '방을 나갈까요?\n입장한 상대가 새 방장이 되어 방이 계속 유지됩니다.'
+    : '방을 나갈까요?\n상대가 접속 중이 아니라 방이 닫힙니다.';
+  if (!confirm(msg)) return;
   if (ws?.readyState === 1) ws.send(JSON.stringify({ type: 'leave' }));
   if (!host) endSession(); // 방장은 서버의 closed 메시지를 받으면 정리된다
 };
@@ -1033,16 +1192,18 @@ async function openInvite({ id, key }) {
 $('#ivback').onclick = () => { clearHash(); show('home'); };
 
 addEventListener('hashchange', () => {
-  const id = location.hash.slice(1), j = parseJoin();
+  const id = location.hash.slice(1), j = parseJoin(), rl = parseRules();
   if (j) openInvite(j);
+  else if (rl) openRules(rl);
   else if (ROOM_ID.test(id)) openRoom(id);
   else if (!$('#view').hidden || !$('#invite').hidden) show('home');
 });
 
 /* ---------- 시작 ---------- */
 {
-  const j = parseJoin();
+  const j = parseJoin(), rl = parseRules();
   if (j) openInvite(j);                 // 초대 링크로 들어옴 (진행 중인 내 방이 있으면 입장 시 서버가 알려 주고 그 방으로 돌려보낸다)
+  else if (rl && !session) openRules(rl); // 규칙 공유 링크로 들어옴 -> 규칙이 채워진 방 만들기 화면 (진행 중인 방이 있으면 그 방으로 복귀한다)
   else if (session) connectRoom();
   else if (ROOM_ID.test(location.hash.slice(1))) openRoom(location.hash.slice(1));
   else show('home');

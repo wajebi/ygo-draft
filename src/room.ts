@@ -5,7 +5,7 @@ import {
   dealPacks, defaultPlan, makePlan, parsePicks, parseSettings, randInt, randomPicks, buildDecks, sameSettings,
   type Kind, type Pack, type Picks, type Seat, type Settings, type Turn, type TurnBy,
 } from './draft';
-import { WAIT_GRACE_MS, WAIT_MAX_MS } from './lobby';
+import { WAIT_GRACE_MS, WAIT_MAX_MS, newInviteKey } from './lobby';
 
 const STATE_VERSION = 3; // 새 필드는 모두 선택값이라 v3 상태와 호환된다. (진행 중이던 방을 폐기하지 않는다)
 
@@ -17,7 +17,8 @@ const CHAT_MIN_GAP_MS = 500;  // 같은 플레이어의 연속 전송 최소 간
 interface State {
   v: number;
   // waiting : 방장 혼자 상대를 기다리는 중 ('방 만들기' 전용) — 이때만 방장이 설정을 바꿀 수 있다
-  // lobby   : 상대가 입장했고 방장이 '시작'을 누르기를 기다리는 중 — 설정 고정
+  // lobby   : 상대가 입장했고, 상대의 '준비 완료' 뒤에 방장이 '시작'을 누르기를 기다리는 중 — 설정 고정
+  //           (이 단계에서 방장이 나가거나 오래 돌아오지 않으면 접속 중인 상대가 방장이 되어 waiting 으로 돌아간다)
   // drafting: 카드 선택 중 / choosing: 먼저 끝낸 플레이어가 선·후공 선택 중 / done: 종료
   phase: 'waiting' | 'lobby' | 'drafting' | 'choosing' | 'done';
   tokens: [string, string | null];         // 플레이어별 세션 토큰 (재접속 키). waiting 동안 [1]은 null. 좌석 0 = 방장
@@ -28,6 +29,7 @@ interface State {
   waitUntil?: number;                      // waiting/lobby: 이 시각까지 시작하지 않으면 방을 닫는다
   offlineSince?: number | null;            // waiting/lobby: 방장 접속이 끊긴 시각 (WAIT_GRACE_MS 후 방 닫힘)
   guestOfflineSince?: number | null;       // lobby: 상대 접속이 끊긴 시각 (WAIT_GRACE_MS 후 자리 비움)
+  guestReady?: boolean;                    // lobby: 상대(게스트)가 '준비 완료'를 눌렀는가. 방장은 이때만 시작할 수 있다.
   left?: [boolean, boolean];               // done: 방을 나간 플레이어
   deadline: number;                        // 드래프트 마감 시각 (ms)
   packs: Pack[][];                         // packs[p][round] : p에게만 보여줄 카드들
@@ -105,6 +107,7 @@ export class Room extends DurableObject<Env> {
     s.tokens[1] = guestToken;
     s.phase = 'lobby';
     s.guestOfflineSince = now; // 아직 접속 전이므로 유예 시간부터 센다
+    s.guestReady = false;
     s.waitUntil = now + WAIT_MAX_MS;
     this.chat = [];
     await this.save();
@@ -113,14 +116,23 @@ export class Room extends DurableObject<Env> {
     return true;
   }
 
+  // 접속을 받자마자 닫는다. 클라이언트가 "이 방에는 더는 들어갈 수 없다"(4403/4404)를 알아채고 재접속을 멈추게 하려는 것.
+  // (HTTP 403/404 로 거절하면 브라우저는 이유를 알 수 없어 계속 재시도한다)
+  private rejectSocket(code: 4403 | 4404, reason: string) {
+    const [client, server] = Object.values(new WebSocketPair());
+    server.accept();
+    server.close(code, reason);
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
   async fetch(req: Request) {
-    const s = this.s;
-    if (!s) return new Response('no room', { status: 404 });
     if (req.headers.get('Upgrade') !== 'websocket') return new Response('expected websocket', { status: 426 });
+    const s = this.s;
+    if (!s) return this.rejectSocket(4404, 'no room');
 
     const token = new URL(req.url).searchParams.get('token');
     const idx = token ? s.tokens.indexOf(token) : -1;
-    if (idx < 0 || s.left?.[idx]) return new Response('forbidden', { status: 403 });
+    if (idx < 0 || s.left?.[idx]) return this.rejectSocket(4403, 'forbidden'); // 방장 권한을 넘기고 나간 사람의 옛 토큰도 여기서 걸러진다
     const p = idx as Seat;
 
     for (const old of this.ctx.getWebSockets(String(p))) old.close(4000, 'replaced'); // 다중 탭 방지
@@ -151,6 +163,7 @@ export class Room extends DurableObject<Env> {
     if (m?.type === 'chat') return this.onChat(s, p, m, now);
     if (m?.type === 'leave') return this.onLeave(s, p);
     if (m?.type === 'settings') return this.onSettings(s, p, m);
+    if (m?.type === 'ready') return this.onReady(s, p, m);
     if (m?.type === 'start') return this.onStart(s, p);
     if (s.phase === 'drafting') await this.onPick(s, p, m, now);
     else if (s.phase === 'choosing') await this.onTurn(s, p, m, now);
@@ -189,10 +202,20 @@ export class Room extends DurableObject<Env> {
     catch (e) { console.error('lobby updateSettings failed', e); }
   }
 
-  // ---- 0-b) 시작: 방장만, 상대가 입장해 있을 때만 ----
+  // ---- 0-b) 준비 완료: 게스트만, 로비에서만. 방장은 게스트가 준비 완료 상태일 때만 시작할 수 있다 ----
+  private async onReady(s: State, p: Seat, m: any) {
+    if (s.phase !== 'lobby' || p !== 1 || typeof m.ready !== 'boolean') return;
+    if (!!s.guestReady === m.ready) return void this.sendTo(p, { type: 'ready', ready: m.ready });
+    s.guestReady = m.ready;
+    await this.save();
+    for (const seat of [0, 1] as const) this.sendTo(seat, { type: 'ready', ready: m.ready });
+  }
+
+  // ---- 0-c) 시작: 방장만, 상대가 입장해 있고 '준비 완료' 상태일 때만 ----
   private async onStart(s: State, p: Seat) {
     if (s.phase !== 'lobby' || p !== 0) return;
     if (!this.isOnline(1)) return void this.sendTo(p, { type: 'error', code: 'guest_offline' });
+    if (!s.guestReady) return void this.sendTo(p, { type: 'error', code: 'not_ready' });
 
     const settings = cfg(s), plan = makePlan(settings);
     s.phase = 'drafting';
@@ -201,7 +224,7 @@ export class Room extends DurableObject<Env> {
     s.picks = [Array(plan.length).fill(null), Array(plan.length).fill(null)];
     s.finishedAt = [null, null];
     s.deadline = Date.now() + draftMs(settings);
-    s.waitUntil = undefined; s.offlineSince = undefined; s.guestOfflineSince = undefined;
+    s.waitUntil = undefined; s.offlineSince = undefined; s.guestOfflineSince = undefined; s.guestReady = undefined;
     await this.save();
     await this.ctx.storage.setAlarm(s.deadline);
     this.broadcastState(); // 두 화면 모두 드래프트 화면으로 바뀐다 (채팅 기록은 그대로)
@@ -287,12 +310,16 @@ export class Room extends DurableObject<Env> {
   }
 
   // ---- 방 나가기 ----
-  //  waiting: 방장이 방을 닫는다 / lobby: 방장이 나가면 방이 닫히고, 상대가 나가면 다시 상대를 기다린다
+  //  waiting: 방장이 방을 닫는다
+  //  lobby  : 방장이 나가면 접속 중인 상대가 방장이 된다(상대가 접속 중이 아니면 방이 닫힌다). 상대가 나가면 다시 상대를 기다린다.
   //  done   : 나간 사람은 더는 이 방에 들어올 수 없다. 두 사람이 모두 나가면 방과 채팅이 삭제된다.
   //  drafting/choosing 중에는 나갈 수 없다.
   private async onLeave(s: State, p: Seat) {
     if (s.phase === 'waiting' && p === 0) return this.destroyRoom('closed');
-    if (s.phase === 'lobby') return p === 0 ? this.destroyRoom('closed') : this.removeGuest('left');
+    if (s.phase === 'lobby') {
+      if (p === 1) return this.removeGuest('left');
+      return this.isOnline(1) ? this.transferHost('left') : this.destroyRoom('closed');
+    }
     if (s.phase === 'done') return this.markLeft(s, p);
   }
 
@@ -336,6 +363,7 @@ export class Room extends DurableObject<Env> {
     s.tokens[1] = null;
     s.phase = 'waiting';
     s.guestOfflineSince = undefined;
+    s.guestReady = undefined;
     s.waitUntil = Date.now() + WAIT_MAX_MS;
     this.chat = []; // 다음에 들어오는 사람이 이전 대화를 보지 않도록
     for (const ws of guestSockets) {
@@ -347,6 +375,42 @@ export class Room extends DurableObject<Env> {
     this.broadcastState(); // 방장 화면: 다시 대기실(설정 변경 가능)
     try { await this.lobbyStub().releaseGuest(this.ctx.id.toString()); }
     catch (e) { console.error('lobby releaseGuest failed', e); }
+  }
+
+  // 로비에서 방장이 나갔다(스스로 나감 / 오래 접속하지 않음) -> 접속 중인 상대(좌석 1)가 방장(좌석 0)을 넘겨받고, 방은 다시 '상대 대기' 상태가 된다.
+  // 좌석 번호는 WebSocket 태그에 묶여 있어 바꿀 수 없으므로, 새 방장의 연결은 4001 로 닫아 같은 토큰으로 다시 접속하게 한다.
+  // 비공개 방은 초대 키를 새로 만든다. (나간 사람이 옛 링크로 곧바로 다시 들어오지 못하게)
+  private async transferHost(reason: 'left' | 'idle') {
+    const s = this.s;
+    if (!s || s.phase !== 'lobby' || s.tokens[1] === null) return;
+    const oldHost = this.ctx.getWebSockets('0'), newHost = this.ctx.getWebSockets('1');
+    const now = Date.now();
+
+    // await 전에 동기적으로 상태를 바꾼다. (그 사이 도착하는 메시지·접속이 옛 상태를 보지 않도록)
+    s.tokens = [s.tokens[1], null];
+    s.phase = 'waiting';
+    s.guestReady = undefined;
+    s.guestOfflineSince = undefined;
+    s.offlineSince = now;                 // 새 방장은 새 좌석으로 다시 접속하기 전이므로 유예 시간부터 센다
+    s.waitUntil = now + WAIT_MAX_MS;
+    if (s.meta && !s.meta.isPublic) s.meta.inviteKey = newInviteKey();
+    this.chat = [];
+    const inviteKey = s.meta?.isPublic === false ? s.meta.inviteKey : null;
+
+    for (const ws of oldHost) {
+      try { ws.send(JSON.stringify({ type: 'closed', reason: reason === 'left' ? 'left' : 'handover' })); ws.close(1000, 'handover'); } catch {}
+    }
+    for (const ws of newHost) {
+      try { ws.send(JSON.stringify({ type: 'promoted', reason })); ws.close(4001, 'promoted'); } catch {}
+    }
+
+    await this.save();
+    await this.ctx.storage.delete('chat');
+    await this.armWait();
+    for (let i = 0; i < 2; i++) { // 로비 기록(방장 ID, 상태, 초대 키)도 맞춘다. 실패해도 방 자체의 상태가 기준이다.
+      try { await this.lobbyStub().transferHost(this.ctx.id.toString(), inviteKey); return; }
+      catch (e) { console.error('lobby transferHost failed', e); }
+    }
   }
 
   // 대기/로비 중 알람: 가장 이른 시각 = 최대 대기 시간 / 방장 접속 끊김 + 유예 / (로비) 상대 접속 끊김 + 유예
@@ -366,7 +430,12 @@ export class Room extends DurableObject<Env> {
     if (s.phase === 'lobby') {
       if (this.isOnline(1)) s.guestOfflineSince = null; else s.guestOfflineSince ??= now;
     }
-    if (now >= (s.waitUntil ?? 0) || (!hostOn && now >= s.offlineSince! + WAIT_GRACE_MS)) return this.destroyRoom('expired');
+    if (now >= (s.waitUntil ?? 0)) return this.destroyRoom('expired');
+    if (!hostOn && now >= s.offlineSince! + WAIT_GRACE_MS) {
+      // 로비에서 방장이 돌아오지 않으면 접속 중인 상대가 방장을 넘겨받는다. 넘겨줄 사람이 없으면 방을 닫는다.
+      if (s.phase === 'lobby' && this.isOnline(1)) return this.transferHost('idle');
+      return this.destroyRoom('expired');
+    }
     if (s.phase === 'lobby' && s.guestOfflineSince != null && now >= s.guestOfflineSince + WAIT_GRACE_MS) return this.removeGuest('idle');
     await this.save();
     await this.armWait();
@@ -402,8 +471,12 @@ export class Room extends DurableObject<Env> {
       s.offlineSince ??= Date.now();
       await this.save();
       await this.armWait();
-    } else if (s?.phase === 'lobby') {       // 로비: 방장이면 방 닫힘 유예, 상대면 자리 비움 유예
-      if (p === 0) s.offlineSince ??= Date.now(); else s.guestOfflineSince ??= Date.now();
+    } else if (s?.phase === 'lobby') {       // 로비: 방장이면 방장 권한 이양 유예, 상대면 자리 비움 유예
+      if (p === 0) s.offlineSince ??= Date.now();
+      else {
+        s.guestOfflineSince ??= Date.now();
+        if (s.guestReady) { s.guestReady = false; this.sendTo(0, { type: 'ready', ready: false }); } // 접속이 끊기면 준비 상태도 풀린다
+      }
       await this.save();
       await this.armWait();
     }
@@ -439,6 +512,7 @@ export class Room extends DurableObject<Env> {
         ...common, deadline: 0, rounds: settings.mainRounds + settings.extraRounds, kinds: [],
         packs: [], picks: [], opponentOnline: lobby && this.isOnline(other(p)), opponentDone: 0,
         chat: lobby ? chat : [],
+        guestReady: lobby && !!s.guestReady,
         // 초대 키는 방장에게만 전달한다
         room: { name: s.meta?.name ?? '', isPublic: s.meta?.isPublic ?? true, inviteKey: p === 0 ? (s.meta?.inviteKey ?? null) : null },
       };

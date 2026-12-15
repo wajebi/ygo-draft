@@ -3,7 +3,7 @@ import pool from './pool.json';
 // ---- 드래프트 규칙: 방마다 달라질 수 있는 값 ----
 // 한 라운드: 서버가 카드 packSize장을 제시 -> 플레이어는 pickCount장을 내 덱으로, 나머지(packSize - pickCount)장은 상대 덱으로.
 // 따라서 한 라운드가 끝나면 각 플레이어 덱에는 (내가 고른 pickCount + 상대가 넘긴 packSize - pickCount) = packSize장이 들어온다.
-//   메인 덱 장수   = mainRounds  * packSize  (<= 60)
+//   메인 덱 장수   = mainRounds  * packSize  (40 ~ 60장)
 //   엑스트라 장수 = extraRounds * packSize  (<= 15)
 export type Order = 'main' | 'extra' | 'random';
 export type Kind = 'main' | 'extra';
@@ -19,7 +19,7 @@ export interface Settings {
 // 방 설정의 상·하한. 클라이언트에도 그대로 내려 보낸다. (GET /api/config, 방 상태)
 export const LIMITS = {
   packMin: 2, packMax: 15,
-  mainDeck: 60, extraDeck: 15,
+  mainDeckMin: 40, mainDeck: 60, extraDeck: 15, // 메인은 40~60장, 엑스트라는 0~15장
   timeMin: 1, timeMax: 30,
 } as const;
 
@@ -67,8 +67,10 @@ function sample(src: number[], k: number): number[] {
 // ---- 설정 검증 ----
 const isInt = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v);
 
-// 상한: 한 덱이 넘으면 안 되는 장수(메인 60 / 엑스트라 15)를 packSize 로 나눈 값
+// 진행 횟수의 범위: 메인은 40장 이상 60장 이하, 엑스트라는 15장 이하가 되도록 packSize 로 나눈 값
+// (packSize 가 2~15 이면 40~60 사이에 packSize 의 배수가 항상 존재한다)
 export const maxRounds = (packSize: number) => ({
+  minMain: Math.ceil(LIMITS.mainDeckMin / packSize),
   main: Math.min(Math.floor(LIMITS.mainDeck / packSize), Math.floor(pool.main.length / (2 * packSize))),
   extra: Math.min(Math.floor(LIMITS.extraDeck / packSize), Math.floor(pool.extra.length / (2 * packSize))),
 });
@@ -83,9 +85,8 @@ export function parseSettings(raw: unknown): Settings | null {
   if (packSize < LIMITS.packMin || packSize > LIMITS.packMax) return null;
   if (pickCount < 1 || pickCount >= packSize) return null; // 전부 가져가거나(선택이 없음) 하나도 안 가져가는 설정은 의미가 없다
   const max = maxRounds(packSize);
-  if (mainRounds < 0 || mainRounds > max.main) return null;       // 메인 덱 60장 초과 불가
+  if (mainRounds < max.minMain || mainRounds > max.main) return null; // 메인 덱은 40장 미만이거나 60장 초과 불가
   if (extraRounds < 0 || extraRounds > max.extra) return null;    // 엑스트라 덱 15장 초과 불가
-  if (mainRounds + extraRounds < 1) return null;
   if (timeMin < LIMITS.timeMin || timeMin > LIMITS.timeMax) return null;
   return { packSize, pickCount, mainRounds, extraRounds, order, timeMin };
 }
