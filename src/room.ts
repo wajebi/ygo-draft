@@ -1,30 +1,36 @@
 import { DurableObject } from 'cloudflare:workers';
 import type { Env } from './env';
 import {
-  ROUNDS, MAIN_ROUNDS, PACK_SIZE, PICKS_PER_ROUND, DRAFT_MS, TURN_CHOOSE_MS, ARCHIVE_TTL_MS,
-  dealPacks, randInt, randomPicks, parsePicks, buildDecks,
-  type Pack, type Picks, type Seat, type Turn, type TurnBy,
+  DEFAULT_SETTINGS, TURN_CHOOSE_MS, ARCHIVE_TTL_MS, draftMs,
+  dealPacks, defaultPlan, makePlan, parsePicks, parseSettings, randInt, randomPicks, buildDecks, sameSettings,
+  type Kind, type Pack, type Picks, type Seat, type Settings, type Turn, type TurnBy,
 } from './draft';
 import { WAIT_GRACE_MS, WAIT_MAX_MS } from './lobby';
 
 const STATE_VERSION = 3; // 새 필드는 모두 선택값이라 v3 상태와 호환된다. (진행 중이던 방을 폐기하지 않는다)
 
-// ---- 채팅 (드래프트 종료 후, 방이 유지되는 동안) ----
+// ---- 채팅 (방 안에서는 언제든지. 두 플레이어가 모두 방을 나가면 방과 함께 사라진다) ----
 const CHAT_MAX_LEN = 200;     // 메시지 최대 길이
 const CHAT_MAX_MSGS = 200;    // 방에 보관하는 최대 메시지 수 (오래된 것부터 삭제)
 const CHAT_MIN_GAP_MS = 500;  // 같은 플레이어의 연속 전송 최소 간격
 
 interface State {
   v: number;
-  // waiting: 방장이 상대를 기다리는 중 ('방 만들기' 전용) / drafting: 카드 선택 중
-  // choosing: 먼저 끝낸 플레이어가 선·후공 선택 중 / done: 종료
-  phase: 'waiting' | 'drafting' | 'choosing' | 'done';
+  // waiting : 방장 혼자 상대를 기다리는 중 ('방 만들기' 전용) — 이때만 방장이 설정을 바꿀 수 있다
+  // lobby   : 상대가 입장했고 방장이 '시작'을 누르기를 기다리는 중 — 설정 고정
+  // drafting: 카드 선택 중 / choosing: 먼저 끝낸 플레이어가 선·후공 선택 중 / done: 종료
+  phase: 'waiting' | 'lobby' | 'drafting' | 'choosing' | 'done';
   tokens: [string, string | null];         // 플레이어별 세션 토큰 (재접속 키). waiting 동안 [1]은 null. 좌석 0 = 방장
   meta?: { name: string; isPublic: boolean; inviteKey: string | null }; // '방 만들기'로 만든 방만 존재
-  waitUntil?: number;                      // waiting: 이 시각까지 상대가 오지 않으면 방을 닫는다
-  offlineSince?: number | null;            // waiting: 방장 접속이 끊긴 시각 (WAIT_GRACE_MS 후 닫힘)
+  settings?: Settings;                     // 없으면(기존 방·무작위 매칭) DEFAULT_SETTINGS
+  rev?: number;                            // 설정을 바꿀 때마다 +1
+  plan?: Kind[];                           // 라운드별 메인/엑스트라. 드래프트 시작 시 정해진다
+  waitUntil?: number;                      // waiting/lobby: 이 시각까지 시작하지 않으면 방을 닫는다
+  offlineSince?: number | null;            // waiting/lobby: 방장 접속이 끊긴 시각 (WAIT_GRACE_MS 후 방 닫힘)
+  guestOfflineSince?: number | null;       // lobby: 상대 접속이 끊긴 시각 (WAIT_GRACE_MS 후 자리 비움)
+  left?: [boolean, boolean];               // done: 방을 나간 플레이어
   deadline: number;                        // 드래프트 마감 시각 (ms)
-  packs: Pack[][];                         // packs[p][round] : p에게만 보여줄 카드 5장
+  packs: Pack[][];                         // packs[p][round] : p에게만 보여줄 카드들
   picks: (Picks | null)[][];               // picks[p][round] : 서버에만 존재, 종료 전엔 본인에게만 전달
   finishedAt: [number | null, number | null]; // 제한 시간 안에 모든 라운드를 마친 시각 (못 마쳤으면 null)
   chooser: Seat | null;                    // 선·후공 선택권을 얻은 플레이어
@@ -37,6 +43,8 @@ interface ChatMsg { from: Seat; text: string; at: number }
 
 const count = (a: (Picks | null)[]) => a.filter((x) => x !== null).length;
 const other = (p: number) => (1 - p) as Seat;
+const cfg = (s: State): Settings => s.settings ?? DEFAULT_SETTINGS;
+const planOf = (s: State): Kind[] => s.plan ?? defaultPlan();
 
 export class Room extends DurableObject<Env> {
   private s: State | undefined;
@@ -57,12 +65,15 @@ export class Room extends DurableObject<Env> {
   }
 
   private save() { return this.ctx.storage.put('s', this.s); }
+  private lobbyStub() { return this.env.MATCHMAKER.get(this.env.MATCHMAKER.idFromName('global')); }
 
-  // Matchmaker가 RPC로 호출
+  // Matchmaker가 RPC로 호출: 무작위 매칭 — 기존 규칙으로 곧바로 시작
   async init(tokens: [string, string]) {
+    const settings = DEFAULT_SETTINGS, plan = makePlan(settings);
     this.s = {
-      v: STATE_VERSION, phase: 'drafting', tokens, deadline: Date.now() + DRAFT_MS, packs: dealPacks(),
-      picks: [Array(ROUNDS).fill(null), Array(ROUNDS).fill(null)],
+      v: STATE_VERSION, phase: 'drafting', tokens, settings, plan, deadline: Date.now() + draftMs(settings),
+      packs: dealPacks(settings, plan),
+      picks: [Array(plan.length).fill(null), Array(plan.length).fill(null)],
       finishedAt: [null, null], chooser: null, chooseDeadline: null, turn: null, endedAt: null,
     };
     await this.save();
@@ -70,11 +81,13 @@ export class Room extends DurableObject<Env> {
   }
 
   // Matchmaker가 RPC로 호출: '방 만들기' — 상대가 올 때까지 대기 상태로 시작
-  async initCustom(a: { token: string; name: string; isPublic: boolean; inviteKey: string | null }): Promise<boolean> {
+  async initCustom(a: { token: string; name: string; isPublic: boolean; inviteKey: string | null; settings: Settings }): Promise<boolean> {
     if (this.s) return false;
+    const settings = parseSettings(a.settings);
+    if (!settings) return false;
     const now = Date.now();
     this.s = {
-      v: STATE_VERSION, phase: 'waiting', tokens: [a.token, null], deadline: 0, packs: [[], []], picks: [[], []],
+      v: STATE_VERSION, phase: 'waiting', tokens: [a.token, null], settings, rev: 0, deadline: 0, packs: [[], []], picks: [[], []],
       finishedAt: [null, null], chooser: null, chooseDeadline: null, turn: null, endedAt: null,
       meta: { name: a.name, isPublic: a.isPublic, inviteKey: a.inviteKey },
       waitUntil: now + WAIT_MAX_MS, offlineSince: now, // 방장이 아직 접속 전이므로 유예 시간부터 센다
@@ -84,20 +97,19 @@ export class Room extends DurableObject<Env> {
     return true;
   }
 
-  // Matchmaker가 RPC로 호출: 상대가 입장 -> 드래프트 시작
-  async startDraft(guestToken: string): Promise<boolean> {
+  // Matchmaker가 RPC로 호출: 상대가 입장 -> 드래프트는 시작하지 않고 로비 상태로. 이 순간부터 설정은 고정된다.
+  async guestJoin(guestToken: string): Promise<boolean> {
     const s = this.s;
     if (!s || s.phase !== 'waiting' || s.tokens[1] !== null) return false;
+    const now = Date.now();
     s.tokens[1] = guestToken;
-    s.phase = 'drafting';
-    s.packs = dealPacks();
-    s.picks = [Array(ROUNDS).fill(null), Array(ROUNDS).fill(null)];
-    s.deadline = Date.now() + DRAFT_MS;
-    s.waitUntil = undefined;
-    s.offlineSince = undefined;
+    s.phase = 'lobby';
+    s.guestOfflineSince = now; // 아직 접속 전이므로 유예 시간부터 센다
+    s.waitUntil = now + WAIT_MAX_MS;
+    this.chat = [];
     await this.save();
-    await this.ctx.storage.setAlarm(s.deadline);
-    this.broadcastState(); // 대기실에 있던 방장 화면이 드래프트 화면으로 바뀐다
+    await this.armWait();
+    this.broadcastState(); // 대기실에 있던 방장 화면이 로비 화면으로 바뀐다
     return true;
   }
 
@@ -108,16 +120,19 @@ export class Room extends DurableObject<Env> {
 
     const token = new URL(req.url).searchParams.get('token');
     const idx = token ? s.tokens.indexOf(token) : -1;
-    if (idx < 0) return new Response('forbidden', { status: 403 });
+    if (idx < 0 || s.left?.[idx]) return new Response('forbidden', { status: 403 });
     const p = idx as Seat;
 
     for (const old of this.ctx.getWebSockets(String(p))) old.close(4000, 'replaced'); // 다중 탭 방지
     const [client, server] = Object.values(new WebSocketPair());
     this.ctx.acceptWebSocket(server, [String(p)]);
-    if (s.phase === 'waiting' && s.offlineSince != null) { // 방장이 돌아왔다 -> 닫힘 유예 해제
-      s.offlineSince = null;
-      await this.save();
-      await this.armWait();
+    if (s.phase === 'waiting' || s.phase === 'lobby') { // 돌아왔다 -> 닫힘/자리 비움 유예 해제
+      const back = p === 0 ? s.offlineSince != null : s.guestOfflineSince != null;
+      if (back) {
+        if (p === 0) s.offlineSince = null; else s.guestOfflineSince = null;
+        await this.save();
+        await this.armWait();
+      }
     }
     server.send(JSON.stringify(this.snapshot(p)));
     this.sendTo(other(p), { type: 'presence', online: true });
@@ -135,13 +150,16 @@ export class Room extends DurableObject<Env> {
 
     if (m?.type === 'chat') return this.onChat(s, p, m, now);
     if (m?.type === 'leave') return this.onLeave(s, p);
+    if (m?.type === 'settings') return this.onSettings(s, p, m);
+    if (m?.type === 'start') return this.onStart(s, p);
     if (s.phase === 'drafting') await this.onPick(s, p, m, now);
     else if (s.phase === 'choosing') await this.onTurn(s, p, m, now);
   }
 
-  // ---- 채팅: 드래프트가 끝난 뒤(선·후공 단계 포함) 두 플레이어끼리만 ----
+  // ---- 채팅: 두 플레이어가 모두 있는 동안이라면 단계와 상관없이 (로비·드래프트·종료 후) ----
   private async onChat(s: State, p: Seat, m: any, now: number) {
-    if (s.phase === 'waiting' || s.phase === 'drafting' || typeof m.text !== 'string') return;
+    if (s.phase === 'waiting' || typeof m.text !== 'string') return; // 상대가 아직 없다
+    if (s.left?.[other(p)]) return;                                   // 상대가 방을 나갔다
     // 제어문자 제거, 공백 정리, 길이 제한
     const text = m.text.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, CHAT_MAX_LEN);
     if (!text) return;
@@ -152,37 +170,74 @@ export class Room extends DurableObject<Env> {
     if (this.chat.length > CHAT_MAX_MSGS) this.chat.splice(0, this.chat.length - CHAT_MAX_MSGS);
     await this.ctx.storage.put('chat', this.chat); // 재접속/하이버네이션 후에도 유지
 
-    const at = now;
-    for (const seat of [0, 1] as const) this.sendTo(seat, { type: 'chat', msg: { mine: seat === p, text, at } });
+    for (const seat of [0, 1] as const) this.sendTo(seat, { type: 'chat', msg: { mine: seat === p, text, at: now } });
   }
 
-  // ---- 1) 드래프트: 라운드마다 5장 중 3장 ----
+  // ---- 0-a) 설정 변경: 방장만, 상대가 입장하기 전(waiting)에만 ----
+  private async onSettings(s: State, p: Seat, m: any) {
+    if (s.phase !== 'waiting' || p !== 0) return; // 상대가 들어온 뒤에는 조건을 바꿀 수 없다
+    const next = parseSettings(m.settings);
+    if (!next) return void this.sendTo(p, { type: 'error', code: 'bad_settings' });
+    if (sameSettings(next, cfg(s))) return void this.sendTo(p, this.snapshot(p));
+
+    s.settings = next;
+    s.rev = (s.rev ?? 0) + 1;
+    await this.save();
+    this.broadcastState();
+    // 로비(목록·초대 화면)에 보이는 값도 맞춘다. 실패해도 방 자체의 설정이 기준이다.
+    try { await this.lobbyStub().updateSettings(this.ctx.id.toString(), next, s.rev); }
+    catch (e) { console.error('lobby updateSettings failed', e); }
+  }
+
+  // ---- 0-b) 시작: 방장만, 상대가 입장해 있을 때만 ----
+  private async onStart(s: State, p: Seat) {
+    if (s.phase !== 'lobby' || p !== 0) return;
+    if (!this.isOnline(1)) return void this.sendTo(p, { type: 'error', code: 'guest_offline' });
+
+    const settings = cfg(s), plan = makePlan(settings);
+    s.phase = 'drafting';
+    s.plan = plan;
+    s.packs = dealPacks(settings, plan);
+    s.picks = [Array(plan.length).fill(null), Array(plan.length).fill(null)];
+    s.finishedAt = [null, null];
+    s.deadline = Date.now() + draftMs(settings);
+    s.waitUntil = undefined; s.offlineSince = undefined; s.guestOfflineSince = undefined;
+    await this.save();
+    await this.ctx.storage.setAlarm(s.deadline);
+    this.broadcastState(); // 두 화면 모두 드래프트 화면으로 바뀐다 (채팅 기록은 그대로)
+    try { await this.lobbyStub().markDrafting(this.ctx.id.toString(), settings); }
+    catch (e) { console.error('lobby markDrafting failed', e); }
+  }
+
+  // ---- 1) 드래프트: 라운드마다 packSize장 중 pickCount장 ----
   private async onPick(s: State, p: Seat, m: any, now: number) {
     if (now > s.deadline || m?.type !== 'pick') return;
+    const plan = planOf(s), rounds = plan.length;
     if (m.round !== count(s.picks[p])) return; // 현재 라운드만 선택 가능 (순서 강제)
-    const choices = parsePicks(m.choices);
+    const choices = parsePicks(m.choices, cfg(s));
     if (!choices) return;
 
     const round: number = m.round;
     s.picks[p][round] = choices;
     const done = count(s.picks[p]);
-    if (done === ROUNDS) s.finishedAt[p] = now; // 제한 시간 안에 전부 마친 시각
+    if (done === rounds) s.finishedAt[p] = now; // 제한 시간 안에 전부 마친 시각
     await this.save();
 
     // 다음 팩은 이 시점에야 처음 본인에게만 전달된다. (선택 전에는 누구에게도 공개되지 않음)
-    const next = round + 1 < ROUNDS ? s.packs[p][round + 1] : null;
-    this.sendTo(p, { type: 'picked', round, choices, next });
+    const hasNext = round + 1 < rounds;
+    this.sendTo(p, { type: 'picked', round, choices, next: hasNext ? s.packs[p][round + 1] : null, nextKind: hasNext ? plan[round + 1] : null });
     this.sendTo(other(p), { type: 'progress', done }); // 개수만 공개, 카드 정보 없음
 
-    if (s.picks.every((a) => count(a) === ROUNDS)) await this.endDraft();
+    if (s.picks.every((a) => count(a) === rounds)) await this.endDraft();
   }
 
   // 드래프트 종료 (둘 다 완료 or 마감 시각) -> 선·후공 결정 단계로
   private async endDraft() {
     const s = this.s!;
     if (s.phase !== 'drafting') return;
+    const rounds = planOf(s).length;
     for (const picks of s.picks)
-      for (let i = 0; i < ROUNDS; i++) if (picks[i] === null) picks[i] = randomPicks();
+      for (let i = 0; i < rounds; i++) if (picks[i] === null) picks[i] = randomPicks(cfg(s));
 
     const [a, b] = s.finishedAt;
     let chooser: Seat | null = null;
@@ -226,19 +281,41 @@ export class Room extends DurableObject<Env> {
   // 로비의 '참여 중' 기록 삭제. 실패해도 expires_at 이 지나면 로비가 알아서 정리한다.
   private async releaseLobby() {
     const id = this.ctx.id.toString();
-    const lobby = this.env.MATCHMAKER.get(this.env.MATCHMAKER.idFromName('global'));
     for (let i = 0; i < 2; i++) {
-      try { await lobby.releaseRoom(id); return; } catch (e) { console.error('lobby release failed', e); }
+      try { await this.lobbyStub().releaseRoom(id); return; } catch (e) { console.error('lobby release failed', e); }
     }
   }
 
-  // ---- 0) 대기실: 방장이 상대를 기다린다 ----
+  // ---- 방 나가기 ----
+  //  waiting: 방장이 방을 닫는다 / lobby: 방장이 나가면 방이 닫히고, 상대가 나가면 다시 상대를 기다린다
+  //  done   : 나간 사람은 더는 이 방에 들어올 수 없다. 두 사람이 모두 나가면 방과 채팅이 삭제된다.
+  //  drafting/choosing 중에는 나갈 수 없다.
   private async onLeave(s: State, p: Seat) {
-    if (s.phase === 'waiting' && p === 0) await this.destroyWaiting('closed'); // 방장이 직접 방 닫기
+    if (s.phase === 'waiting' && p === 0) return this.destroyRoom('closed');
+    if (s.phase === 'lobby') return p === 0 ? this.destroyRoom('closed') : this.removeGuest('left');
+    if (s.phase === 'done') return this.markLeft(s, p);
   }
 
-  // 방을 없앤다. this.s 를 가장 먼저 동기적으로 지우므로, 이후 도착하는 startDraft/접속은 모두 거절된다.
-  private async destroyWaiting(reason: 'closed' | 'expired') {
+  private async markLeft(s: State, p: Seat) {
+    s.left ??= [false, false];
+    if (s.left[p]) return;
+    s.left[p] = true;
+    this.sendTo(other(p), { type: 'left' }); // 상대 화면: 더 이상 대화할 수 없다고 안내
+    for (const ws of this.ctx.getWebSockets(String(p))) {
+      try { ws.send(JSON.stringify({ type: 'closed', reason: 'left' })); ws.close(1000, 'left'); } catch {}
+    }
+    if (s.left[0] && s.left[1]) { // 모두 나갔다 -> 채팅을 포함해 방을 지운다. (종료된 방 목록의 덱 기록은 별도로 24시간 유지)
+      this.s = undefined;
+      this.chat = [];
+      await this.ctx.storage.deleteAlarm();
+      await this.ctx.storage.deleteAll();
+      return;
+    }
+    await this.save();
+  }
+
+  // 대기/로비 방을 없앤다. this.s 를 가장 먼저 동기적으로 지우므로, 이후 도착하는 guestJoin/접속은 모두 거절된다.
+  private async destroyRoom(reason: 'closed' | 'expired') {
     if (!this.s) return;
     const sockets = this.ctx.getWebSockets();
     this.s = undefined;
@@ -251,20 +328,46 @@ export class Room extends DurableObject<Env> {
     await this.releaseLobby();
   }
 
-  // 대기 중 알람: 최대 대기 시간 또는 (방장 접속 끊김 + 유예 시간) 중 빠른 쪽
+  // 로비에서 상대를 내보내고 다시 '상대 대기' 상태로 되돌린다. (상대가 스스로 나감 / 오래 접속하지 않음)
+  private async removeGuest(reason: 'left' | 'idle') {
+    const s = this.s;
+    if (!s || s.phase !== 'lobby') return;
+    const guestSockets = this.ctx.getWebSockets('1');
+    s.tokens[1] = null;
+    s.phase = 'waiting';
+    s.guestOfflineSince = undefined;
+    s.waitUntil = Date.now() + WAIT_MAX_MS;
+    this.chat = []; // 다음에 들어오는 사람이 이전 대화를 보지 않도록
+    for (const ws of guestSockets) {
+      try { ws.send(JSON.stringify({ type: 'closed', reason })); ws.close(1000, 'left'); } catch {}
+    }
+    await this.save();
+    await this.ctx.storage.delete('chat');
+    await this.armWait();
+    this.broadcastState(); // 방장 화면: 다시 대기실(설정 변경 가능)
+    try { await this.lobbyStub().releaseGuest(this.ctx.id.toString()); }
+    catch (e) { console.error('lobby releaseGuest failed', e); }
+  }
+
+  // 대기/로비 중 알람: 가장 이른 시각 = 최대 대기 시간 / 방장 접속 끊김 + 유예 / (로비) 상대 접속 끊김 + 유예
   private async armWait() {
     const s = this.s!;
-    const until = s.waitUntil ?? Date.now();
-    await this.ctx.storage.setAlarm(s.offlineSince == null ? until : Math.min(until, s.offlineSince + WAIT_GRACE_MS));
+    let at = s.waitUntil ?? Date.now();
+    if (s.offlineSince != null) at = Math.min(at, s.offlineSince + WAIT_GRACE_MS);
+    if (s.phase === 'lobby' && s.guestOfflineSince != null) at = Math.min(at, s.guestOfflineSince + WAIT_GRACE_MS);
+    await this.ctx.storage.setAlarm(at);
   }
 
   private async onWaitAlarm() {
     const s = this.s!;
     const now = Date.now();
-    const online = this.isOnline(0);
-    if (online) s.offlineSince = null;
-    else s.offlineSince ??= now;
-    if (now >= (s.waitUntil ?? 0) || (!online && now >= s.offlineSince! + WAIT_GRACE_MS)) return this.destroyWaiting('expired');
+    const hostOn = this.isOnline(0);
+    if (hostOn) s.offlineSince = null; else s.offlineSince ??= now;
+    if (s.phase === 'lobby') {
+      if (this.isOnline(1)) s.guestOfflineSince = null; else s.guestOfflineSince ??= now;
+    }
+    if (now >= (s.waitUntil ?? 0) || (!hostOn && now >= s.offlineSince! + WAIT_GRACE_MS)) return this.destroyRoom('expired');
+    if (s.phase === 'lobby' && s.guestOfflineSince != null && now >= s.guestOfflineSince + WAIT_GRACE_MS) return this.removeGuest('idle');
     await this.save();
     await this.armWait();
   }
@@ -272,8 +375,9 @@ export class Room extends DurableObject<Env> {
   // 종료된 방의 결과를 공개 목록(Archive)에 등록
   private async publish() {
     const s = this.s!;
-    const decks = buildDecks(s.packs, s.picks as Picks[][]);
-    const preview = [0, 1].map((p) => s.picks[p][0]!.map((i) => s.packs[p][0][i])) as [number[], number[]];
+    const decks = buildDecks(s.packs, s.picks as Picks[][], planOf(s));
+    // 목록 썸네일: 첫 라운드에서 각자 고른 카드 (최대 5장)
+    const preview = [0, 1].map((p) => s.picks[p][0]!.map((i) => s.packs[p][0][i]).slice(0, 5)) as [number[], number[]];
     try {
       await this.env.ARCHIVE.get(this.env.ARCHIVE.idFromName('global')).add({
         id: this.ctx.id.toString(), endedAt: s.endedAt!, decks, turn: s.turn!, preview,
@@ -298,14 +402,18 @@ export class Room extends DurableObject<Env> {
       s.offlineSince ??= Date.now();
       await this.save();
       await this.armWait();
+    } else if (s?.phase === 'lobby') {       // 로비: 방장이면 방 닫힘 유예, 상대면 자리 비움 유예
+      if (p === 0) s.offlineSince ??= Date.now(); else s.guestOfflineSince ??= Date.now();
+      await this.save();
+      await this.armWait();
     }
   }
 
-  // 드래프트 마감 -> 선·후공 단계 / 선택 마감 -> 무작위 결정 / 종료 24시간 후 -> 방 삭제
+  // 대기/로비 만료 / 드래프트 마감 -> 선·후공 단계 / 선택 마감 -> 무작위 결정 / 종료 24시간 후 -> 방 삭제
   async alarm() {
     const s = this.s;
     if (!s) return;
-    if (s.phase === 'waiting') return this.onWaitAlarm();
+    if (s.phase === 'waiting' || s.phase === 'lobby') return this.onWaitAlarm();
     if (s.phase === 'drafting') return this.endDraft();
     if (s.phase === 'choosing') return this.finish(randInt(2) as Seat, 'timeout', s.chooser);
     for (const ws of this.ctx.getWebSockets()) try { ws.close(1000, 'room expired'); } catch {}
@@ -317,30 +425,39 @@ export class Room extends DurableObject<Env> {
   // 플레이어 p에게 보내도 되는 정보만 담는다. (상대 packs/picks는 절대 포함하지 않음)
   private snapshot(p: Seat) {
     const s = this.s!;
-    if (s.phase === 'waiting') {
+    const settings = cfg(s), plan = planOf(s);
+    const chat = this.chat.map((c) => ({ mine: c.from === p, text: c.text, at: c.at }));
+    const common = {
+      type: 'state', phase: s.phase, now: Date.now(), seat: p, settings,
+      packSize: settings.packSize, pickCount: settings.pickCount,
+      opponentLeft: !!s.left?.[other(p)],
+    };
+
+    if (s.phase === 'waiting' || s.phase === 'lobby') {
+      const lobby = s.phase === 'lobby';
       return {
-        type: 'state', phase: 'waiting', now: Date.now(), deadline: 0,
-        rounds: ROUNDS, mainRounds: MAIN_ROUNDS, packSize: PACK_SIZE, pickCount: PICKS_PER_ROUND,
-        packs: [], picks: [], opponentOnline: false, opponentDone: 0,
+        ...common, deadline: 0, rounds: settings.mainRounds + settings.extraRounds, kinds: [],
+        packs: [], picks: [], opponentOnline: lobby && this.isOnline(other(p)), opponentDone: 0,
+        chat: lobby ? chat : [],
         // 초대 키는 방장에게만 전달한다
         room: { name: s.meta?.name ?? '', isPublic: s.meta?.isPublic ?? true, inviteKey: p === 0 ? (s.meta?.inviteKey ?? null) : null },
       };
     }
+
+    const rounds = plan.length;
     const mine = count(s.picks[p]);
-    const revealed = s.phase === 'drafting' ? Math.min(mine + 1, ROUNDS) : ROUNDS; // 이미 고른 라운드 + 현재 라운드
+    const revealed = s.phase === 'drafting' ? Math.min(mine + 1, rounds) : rounds; // 이미 고른 라운드 + 현재 라운드
     const snap: Record<string, unknown> = {
-      type: 'state', phase: s.phase, now: Date.now(), deadline: s.deadline,
-      rounds: ROUNDS, mainRounds: MAIN_ROUNDS, packSize: PACK_SIZE, pickCount: PICKS_PER_ROUND,
+      ...common, deadline: s.deadline, rounds, kinds: plan.slice(0, revealed),
       packs: s.packs[p].slice(0, revealed), picks: s.picks[p],
-      opponentOnline: this.isOnline(other(p)), opponentDone: count(s.picks[other(p)]),
+      opponentOnline: this.isOnline(other(p)), opponentDone: count(s.picks[other(p)]), chat,
     };
     if (s.meta) snap.roomName = s.meta.name;
     if (s.phase !== 'drafting') {
       // 드래프트가 끝난 뒤에는 두 덱이 공개된다. (선·후공 선택도 이 정보를 보고 한다)
-      const d = buildDecks(s.packs, s.picks as Picks[][]);
+      const d = buildDecks(s.packs, s.picks as Picks[][], plan);
       snap.result = { me: d[p], opponent: d[other(p)] };
     }
-    if (s.phase !== 'drafting') snap.chat = this.chat.map((c) => ({ mine: c.from === p, text: c.text, at: c.at }));
     if (s.phase === 'choosing') snap.choose = { byMe: s.chooser === p, deadline: s.chooseDeadline };
     if (s.phase === 'done') {
       const t = s.turn!;

@@ -1,8 +1,9 @@
 // 방 만들기(로비) 공용 상수 / 타입 / 헬퍼
+import type { Settings } from './draft';
 
 export const ROOM_NAME_MAX = 30;               // 방 이름 최대 글자 수
-export const WAIT_MAX_MS = 60 * 60 * 1000;     // 상대를 기다리는 방의 최대 유지 시간
-export const WAIT_GRACE_MS = 90 * 1000;        // 대기 중 방장 접속이 끊긴 뒤 방을 닫기까지의 유예 시간
+export const WAIT_MAX_MS = 60 * 60 * 1000;     // 상대를 기다리는(또는 시작을 기다리는) 방의 최대 유지 시간
+export const WAIT_GRACE_MS = 90 * 1000;        // 대기 중 접속이 끊긴 뒤 방을 닫거나(방장) 자리를 비우기(상대)까지의 유예 시간
 export const LOBBY_SLACK_MS = 60 * 1000;       // Room 쪽 만료보다 로비 기록을 조금 더 늦게 정리 (안전 여유)
 export const MAX_WAITING_ROOMS = 200;          // 동시에 열려 있는 대기 방 수 상한 (목록 도배 방지)
 export const LIST_LIMIT = 100;
@@ -16,7 +17,8 @@ export type LobbyError =
   | 'bad_name'         // 방 이름이 비었거나 형식 오류
   | 'already_in_room'  // 이미 다른 방(또는 매칭 대기열)에 참여 중
   | 'not_found'        // 없는 방 / 이미 닫힌 방
-  | 'in_progress'      // 이미 상대가 입장해 드래프트가 진행 중
+  | 'in_progress'      // 이미 상대가 입장했거나 드래프트가 진행 중
+  | 'bad_settings'     // 방 설정이 규칙에 어긋남
   | 'forbidden'        // 비공개 방인데 초대 키가 없거나 틀림
   | 'too_many_rooms'   // 열린 방이 너무 많음
   | 'server';          // 내부 오류
@@ -35,12 +37,13 @@ export interface RoomInfo {
   id: string;
   name: string;
   isPublic: boolean;
-  status: 'waiting' | 'drafting';   // waiting: 상대 대기 중 / drafting: 드래프트 진행 중
+  status: 'waiting' | 'lobby' | 'drafting';   // waiting: 상대 대기 중 / lobby: 상대가 입장, 방장의 시작 대기 / drafting: 진행 중
   createdAt: number;
+  settings: Settings;
 }
 
 export const HTTP_STATUS: Record<LobbyError, number> = {
-  bad_request: 400, bad_name: 400, already_in_room: 409, not_found: 404,
+  bad_request: 400, bad_name: 400, bad_settings: 400, already_in_room: 409, not_found: 404,
   in_progress: 409, forbidden: 403, too_many_rooms: 503, server: 500,
 };
 

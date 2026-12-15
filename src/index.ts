@@ -3,6 +3,7 @@ import { Matchmaker } from './matchmaker';
 import { Room } from './room';
 import { Archive } from './archive';
 import { HTTP_STATUS, ROOM_ID_RE, type Fail } from './lobby';
+import { DEFAULT_SETTINGS, LIMITS, maxRounds } from './draft';
 
 export { Matchmaker, Room, Archive };
 
@@ -17,7 +18,7 @@ const reply = (r: { ok: boolean; code?: Fail['code'] }) =>
 // 작은 JSON 본문만 받는다. (Content-Length 없는 요청은 거절)
 async function readJson(req: Request): Promise<Record<string, unknown> | null> {
   const len = Number(req.headers.get('content-length'));
-  if (!(len >= 0 && len <= 2048)) return null;
+  if (!(len >= 0 && len <= 4096)) return null;
   try {
     const v = JSON.parse(await req.text());
     return v && typeof v === 'object' && !Array.isArray(v) ? v : null;
@@ -39,11 +40,17 @@ export default {
     if (pathname === '/api/rooms' && req.method === 'GET') {
       return Response.json(await lobby(env).listRooms(), { headers: NO_STORE });
     }
-    // 방 만들기: POST /api/rooms  { playerId, name, public }
+    // 방 설정의 기본값/상·하한: GET /api/config  (클라이언트 입력 화면용. 검증은 항상 서버가 다시 한다)
+    if (pathname === '/api/config' && req.method === 'GET') {
+      return Response.json({ defaults: DEFAULT_SETTINGS, limits: LIMITS, maxRounds: Object.fromEntries(
+        Array.from({ length: LIMITS.packMax - LIMITS.packMin + 1 }, (_, i) => [LIMITS.packMin + i, maxRounds(LIMITS.packMin + i)])) },
+        { headers: { 'cache-control': 'public, max-age=300' } });
+    }
+    // 방 만들기: POST /api/rooms  { playerId, name, public, settings }
     if (pathname === '/api/rooms' && req.method === 'POST') {
       const b = await readJson(req);
       if (!b) return reply(fail('bad_request'));
-      return reply(await lobby(env).createRoom(str(b.playerId), str(b.name), b.public === true));
+      return reply(await lobby(env).createRoom(str(b.playerId), str(b.name), b.public === true, b.settings));
     }
     const r = pathname.match(/^\/api\/rooms\/([0-9a-f]{64})(\/join)?$/);
     if (r && ROOM_ID_RE.test(r[1])) {
@@ -52,7 +59,7 @@ export default {
         const room = await lobby(env).getRoom(r[1]);
         return room ? Response.json({ ok: true, room }, { headers: NO_STORE }) : reply(fail('not_found'));
       }
-      // 입장: POST /api/rooms/<roomId>/join  { playerId, key? }   (비공개 방은 key 필수)
+      // 입장: POST /api/rooms/<roomId>/join  { playerId, key? }   (비공개 방은 key 필수). 입장해도 드래프트는 방장이 시작할 때까지 대기한다.
       if (r[2] && req.method === 'POST') {
         const b = await readJson(req);
         if (!b) return reply(fail('bad_request'));

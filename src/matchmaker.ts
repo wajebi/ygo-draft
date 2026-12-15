@@ -1,6 +1,6 @@
 import { DurableObject } from 'cloudflare:workers';
 import type { Env } from './env';
-import { DRAFT_MS, TURN_CHOOSE_MS } from './draft';
+import { DEFAULT_SETTINGS, TURN_CHOOSE_MS, draftMs, parseSettings, type Settings } from './draft';
 import {
   LIST_LIMIT, LOBBY_SLACK_MS, MAX_WAITING_ROOMS, ROOM_ID_RE, WAIT_MAX_MS,
   cleanRoomName, newInviteKey, parsePlayerId, safeEqual,
@@ -12,6 +12,7 @@ import {
 //  2) 로비: '방 만들기' 방 목록 + "한 플레이어는 한 방에만" 규칙을 한곳에서 판정한다.
 //     (판정과 예약을 이 DO 하나에서 동기적으로 처리하므로 동시 입장에도 경합이 생기지 않는다.)
 //
+// 방 상태: waiting(방장만 있음, 설정 변경 가능) -> lobby(상대 입장, 방장의 시작 대기, 설정 고정) -> drafting.
 // rooms 테이블에는 '아직 끝나지 않은 방'만 존재한다. 드래프트가 끝나거나 방이 닫히면 Room이 releaseRoom()을 호출해 지운다.
 // 호출이 유실돼도 expires_at 이 지나면 자동으로 없는 것으로 취급/삭제된다.
 
@@ -23,13 +24,15 @@ type Row = {
   invite_key: string | null;
   host: string;            // playerId
   guest: string | null;    // playerId
-  status: string;          // 'waiting' | 'drafting'
+  status: string;          // 'waiting' | 'lobby' | 'drafting'
   created_at: number;
   expires_at: number;
+  settings: string | null; // JSON(Settings). null 이면 기존 규칙
+  settings_rev: number;    // Room 이 설정을 바꿀 때마다 +1 (순서가 뒤바뀐 갱신 무시용)
 };
 
 const fail = (code: LobbyError, extra: Partial<Fail> = {}): Fail => ({ ok: false, code, ...extra });
-const draftExpiry = (from: number) => from + DRAFT_MS + TURN_CHOOSE_MS + LOBBY_SLACK_MS;
+const draftExpiry = (from: number, s: Settings) => from + draftMs(s) + TURN_CHOOSE_MS + LOBBY_SLACK_MS;
 
 export class Matchmaker extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
@@ -49,6 +52,10 @@ export class Matchmaker extends DurableObject<Env> {
          expires_at INTEGER NOT NULL
        )`,
     );
+    // 이미 배포된 테이블에는 새 열이 없으므로 한 번만 추가한다. (이미 있으면 오류가 나므로 무시)
+    for (const col of ['settings TEXT', 'settings_rev INTEGER NOT NULL DEFAULT 0']) {
+      try { sql.exec(`ALTER TABLE rooms ADD COLUMN ${col}`); } catch { /* already exists */ }
+    }
     sql.exec('CREATE INDEX IF NOT EXISTS rooms_host ON rooms(host)');
     sql.exec('CREATE INDEX IF NOT EXISTS rooms_guest ON rooms(guest)');
   }
@@ -123,7 +130,7 @@ export class Matchmaker extends DurableObject<Env> {
     const now = Date.now();
     this.run(
       'INSERT INTO rooms (id, mode, name, is_public, invite_key, host, guest, status, created_at, expires_at) VALUES (?, ?, ?, 0, NULL, ?, ?, ?, ?, ?)',
-      roomId, 'random', '', playerId, otherId, 'drafting', now, draftExpiry(now),
+      roomId, 'random', '', playerId, otherId, 'drafting', now, draftExpiry(now, DEFAULT_SETTINGS),
     );
 
     try {
@@ -152,11 +159,13 @@ export class Matchmaker extends DurableObject<Env> {
 
   // ---------------------------------------------------------------- 방 만들기 (RPC)
 
-  async createRoom(rawPlayerId: string, rawName: string, isPublic: boolean): Promise<CreateResult> {
+  async createRoom(rawPlayerId: string, rawName: string, isPublic: boolean, rawSettings: unknown): Promise<CreateResult> {
     const playerId = parsePlayerId(rawPlayerId);
     if (!playerId) return fail('bad_request');
     const name = cleanRoomName(rawName);
     if (!name) return fail('bad_name');
+    const settings = parseSettings(rawSettings ?? DEFAULT_SETTINGS);
+    if (!settings) return fail('bad_settings');
 
     const conflict = this.bound(playerId);
     if (conflict) return conflict;
@@ -171,12 +180,12 @@ export class Matchmaker extends DurableObject<Env> {
     const inviteKey = isPublic ? null : newInviteKey();
     const now = Date.now();
     this.run(
-      'INSERT INTO rooms (id, mode, name, is_public, invite_key, host, guest, status, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)',
-      roomId, 'custom', name, isPublic ? 1 : 0, inviteKey, playerId, 'waiting', now, now + WAIT_MAX_MS + LOBBY_SLACK_MS,
+      'INSERT INTO rooms (id, mode, name, is_public, invite_key, host, guest, status, created_at, expires_at, settings, settings_rev) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, 0)',
+      roomId, 'custom', name, isPublic ? 1 : 0, inviteKey, playerId, 'waiting', now, now + WAIT_MAX_MS + LOBBY_SLACK_MS, JSON.stringify(settings),
     );
 
     let ok = false;
-    try { ok = await this.env.ROOM.get(id).initCustom({ token, name, isPublic, inviteKey }); }
+    try { ok = await this.env.ROOM.get(id).initCustom({ token, name, isPublic, inviteKey, settings }); }
     catch (e) { console.error('room initCustom failed', e); }
     if (!ok) {
       this.run('DELETE FROM rooms WHERE id = ?', roomId);
@@ -199,20 +208,41 @@ export class Matchmaker extends DurableObject<Env> {
     if (!row.is_public && !safeEqual(key ?? '', row.invite_key ?? '')) return fail('forbidden');
 
     // ---- 자리 예약: await 전에 동기적으로 처리해야 동시에 들어온 두 번째 사람이 막힌다.
+    // 입장해도 드래프트는 시작되지 않는다. 방장이 '시작'을 누를 때까지 lobby 상태로 대기한다.
     const token = crypto.randomUUID();
-    this.run('UPDATE rooms SET guest = ?, status = ?, expires_at = ? WHERE id = ?', playerId, 'drafting', draftExpiry(Date.now()), roomId);
+    const now = Date.now();
+    this.run('UPDATE rooms SET guest = ?, status = ?, expires_at = ? WHERE id = ?', playerId, 'lobby', now + WAIT_MAX_MS + LOBBY_SLACK_MS, roomId);
 
-    let started: boolean | null = null; // null: 호출 자체가 실패
-    try { started = await this.env.ROOM.get(this.env.ROOM.idFromString(roomId)).startDraft(token); }
-    catch (e) { console.error('room startDraft failed', e); }
+    let joined: boolean | null = null; // null: 호출 자체가 실패
+    try { joined = await this.env.ROOM.get(this.env.ROOM.idFromString(roomId)).guestJoin(token); }
+    catch (e) { console.error('room guestJoin failed', e); }
 
-    if (started !== true) {
-      if (started === false) this.run('DELETE FROM rooms WHERE id = ?', roomId); // 방이 이미 사라짐
+    if (joined !== true) {
+      if (joined === false) this.run('DELETE FROM rooms WHERE id = ?', roomId); // 방이 이미 사라짐
       else this.run('UPDATE rooms SET guest = NULL, status = ?, expires_at = ? WHERE id = ?', 'waiting', row.expires_at, roomId);
-      return fail(started === false ? 'not_found' : 'server');
+      return fail(joined === false ? 'not_found' : 'server');
     }
     await this.armAlarm();
     return { ok: true, roomId, token };
+  }
+
+  // Room이 호출: 방장이 설정을 바꿨다 (상대가 입장하기 전에만 가능). 목록/초대 화면에 보이는 값을 맞춘다.
+  updateSettings(roomId: string, settings: Settings, rev: number) {
+    this.run('UPDATE rooms SET settings = ?, settings_rev = ? WHERE id = ? AND settings_rev < ?', JSON.stringify(settings), rev, roomId, rev);
+  }
+
+  // Room이 호출: 방장이 시작을 눌러 드래프트가 시작됐다. 만료 시각을 제한 시간에 맞춘다.
+  async markDrafting(roomId: string, settings: Settings) {
+    this.run('UPDATE rooms SET status = ?, expires_at = ? WHERE id = ?', 'drafting', draftExpiry(Date.now(), settings), roomId);
+    await this.armAlarm();
+  }
+
+  // Room이 호출: 상대가 스스로 나갔거나 오래 접속하지 않아 빠졌다 -> 다시 상대를 기다리는 방으로
+  releaseGuest(roomId: string) {
+    this.run(
+      "UPDATE rooms SET guest = NULL, status = 'waiting', expires_at = ? WHERE id = ? AND status = 'lobby'",
+      Date.now() + WAIT_MAX_MS + LOBBY_SLACK_MS, roomId,
+    );
   }
 
   // 방 한 개의 공개 정보 (초대 링크 확인 화면용). 초대 키는 절대 포함하지 않는다.
@@ -255,5 +285,8 @@ export class Matchmaker extends DurableObject<Env> {
 }
 
 function toInfo(r: Row): RoomInfo {
-  return { id: r.id, name: r.name, isPublic: !!r.is_public, status: r.status === 'waiting' ? 'waiting' : 'drafting', createdAt: r.created_at };
+  let settings: Settings = DEFAULT_SETTINGS;
+  if (r.settings) { try { settings = parseSettings(JSON.parse(r.settings)) ?? DEFAULT_SETTINGS; } catch { /* 기존 규칙으로 표시 */ } }
+  const status = r.status === 'waiting' ? 'waiting' : r.status === 'lobby' ? 'lobby' : 'drafting';
+  return { id: r.id, name: r.name, isPublic: !!r.is_public, status, createdAt: r.created_at, settings };
 }
