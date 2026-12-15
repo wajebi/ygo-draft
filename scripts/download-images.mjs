@@ -3,7 +3,8 @@
 //   --rate N      초당 요청 수 (기본 8. YGOPRODeck API 한도가 초당 20회이므로 그 절반 이하로 유지)
 //   --small       작은 이미지(cards_small) 받기. 기본은 원본 크기(cards, 421x614)
 //   --webp        WebP로 변환해서 저장 (npm i -D sharp 필요). 용량이 약 1/3 수준으로 줄어듦
-//   --out DIR     저장 폴더 (기본 public/img)
+//   --width N     --webp 와 함께 쓰면 가로 N px 로 줄여 저장 (예: 421 → 한 장 약 25~35KB)
+//   --out DIR     저장 폴더 (기본 ../ygo-img/img  ← 이미지 서버 프로젝트)
 //
 // 입력: public/cards.json  ({ "<id>": { code: <패스코드>, ... } })
 // 출력: <out>/<id>.jpg 또는 <id>.webp   ← 파일명은 cards.json 의 id (imageUrl(id) 와 동일)
@@ -20,10 +21,11 @@ const opt = (n, d) => { const i = args.indexOf(`--${n}`); return i >= 0 ? args[i
 
 const RATE = Number(opt('rate', 8));
 const LIMIT = Number(opt('limit', Infinity));
-const OUT = opt('out', 'public/img');
+const OUT = opt('out', '../ygo-img/img');
 const BASE = process.env.IMG_BASE ?? 'https://images.ygoprodeck.com/images';
 const SRC_DIR = flag('small') ? 'cards_small' : 'cards';
 const WEBP = flag('webp');
+const WIDTH = Number(opt('width', 0));
 const EXT = WEBP ? 'webp' : 'jpg';
 const MAX_INFLIGHT = 8;
 
@@ -67,7 +69,7 @@ async function handle(id, code) {
   if (existsSync(file)) { stats.skipped++; return; }
   try {
     let buf = await fetchImage(code);
-    if (sharp) buf = await sharp(buf).webp({ quality: 80 }).toBuffer();
+    if (sharp) buf = await (WIDTH ? sharp(buf).resize({ width: WIDTH, withoutEnlargement: true }) : sharp(buf)).webp({ quality: 80 }).toBuffer();
     writeFileSync(`${file}.tmp`, buf);
     renameSync(`${file}.tmp`, file); // 중간에 끊겨도 깨진 파일이 남지 않게
     stats.done++;
