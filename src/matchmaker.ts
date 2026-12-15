@@ -1,8 +1,85 @@
 import { DurableObject } from 'cloudflare:workers';
 import type { Env } from './env';
+import { DRAFT_MS, TURN_CHOOSE_MS } from './draft';
+import {
+  LIST_LIMIT, LOBBY_SLACK_MS, MAX_WAITING_ROOMS, ROOM_ID_RE, WAIT_MAX_MS,
+  cleanRoomName, newInviteKey, parsePlayerId, safeEqual,
+  type CreateResult, type Fail, type JoinResult, type LobbyError, type RoomInfo,
+} from './lobby';
 
-// 전역 싱글턴. 대기 중인 소켓 1개를 보관하다가 두 번째가 오면 방을 만든다.
+// 전역 싱글턴. 두 가지 일을 한다.
+//  1) 무작위 매칭 대기열: 대기 중인 소켓을 보관하다가 두 번째가 오면 방을 만든다.
+//  2) 로비: '방 만들기' 방 목록 + "한 플레이어는 한 방에만" 규칙을 한곳에서 판정한다.
+//     (판정과 예약을 이 DO 하나에서 동기적으로 처리하므로 동시 입장에도 경합이 생기지 않는다.)
+//
+// rooms 테이블에는 '아직 끝나지 않은 방'만 존재한다. 드래프트가 끝나거나 방이 닫히면 Room이 releaseRoom()을 호출해 지운다.
+// 호출이 유실돼도 expires_at 이 지나면 자동으로 없는 것으로 취급/삭제된다.
+
+type Row = {
+  id: string;
+  mode: string;            // 'random' | 'custom'
+  name: string;
+  is_public: number;
+  invite_key: string | null;
+  host: string;            // playerId
+  guest: string | null;    // playerId
+  status: string;          // 'waiting' | 'drafting'
+  created_at: number;
+  expires_at: number;
+};
+
+const fail = (code: LobbyError, extra: Partial<Fail> = {}): Fail => ({ ok: false, code, ...extra });
+const draftExpiry = (from: number) => from + DRAFT_MS + TURN_CHOOSE_MS + LOBBY_SLACK_MS;
+
 export class Matchmaker extends DurableObject<Env> {
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    const sql = ctx.storage.sql;
+    sql.exec(
+      `CREATE TABLE IF NOT EXISTS rooms (
+         id TEXT PRIMARY KEY,
+         mode TEXT NOT NULL,
+         name TEXT NOT NULL,
+         is_public INTEGER NOT NULL,
+         invite_key TEXT,
+         host TEXT NOT NULL,
+         guest TEXT,
+         status TEXT NOT NULL,
+         created_at INTEGER NOT NULL,
+         expires_at INTEGER NOT NULL
+       )`,
+    );
+    sql.exec('CREATE INDEX IF NOT EXISTS rooms_host ON rooms(host)');
+    sql.exec('CREATE INDEX IF NOT EXISTS rooms_guest ON rooms(guest)');
+  }
+
+  private q<T extends Record<string, SqlStorageValue>>(query: string, ...args: SqlStorageValue[]): T[] {
+    return this.ctx.storage.sql.exec<T>(query, ...args).toArray();
+  }
+  private run(query: string, ...args: SqlStorageValue[]) {
+    this.ctx.storage.sql.exec(query, ...args);
+  }
+
+  // ---------------------------------------------------------------- 1인 1방
+
+  // 이 플레이어가 이미 어딘가에 참여 중이면 그 정보를, 아니면 null
+  private bound(playerId: string, exceptSocket?: WebSocket): Fail | null {
+    const r = this.q<Pick<Row, 'id' | 'mode' | 'name'>>(
+      'SELECT id, mode, name FROM rooms WHERE (host = ? OR guest = ?) AND expires_at > ? LIMIT 1',
+      playerId, playerId, Date.now(),
+    )[0];
+    if (r) return fail('already_in_room', { kind: 'room', roomId: r.id, roomName: r.mode === 'custom' ? r.name : undefined });
+
+    const queued = this.ctx.getWebSockets().some((s) => {
+      if (s === exceptSocket || s.readyState !== WebSocket.OPEN) return false;
+      const a = s.deserializeAttachment();
+      return a?.waiting && a.playerId === playerId;
+    });
+    return queued ? fail('already_in_room', { kind: 'queue' }) : null;
+  }
+
+  // ---------------------------------------------------------------- 무작위 매칭 (WebSocket)
+
   async fetch(req: Request) {
     if (req.headers.get('Upgrade') !== 'websocket') return new Response('expected websocket', { status: 426 });
     const [client, server] = Object.values(new WebSocketPair());
@@ -10,30 +87,173 @@ export class Matchmaker extends DurableObject<Env> {
     return new Response(null, { status: 101, webSocket: client });
   }
 
+  // 클라이언트 -> {"type":"join","playerId":"<uuid>"}
   async webSocketMessage(ws: WebSocket, raw: string | ArrayBuffer) {
-    if (raw !== 'join' || ws.deserializeAttachment()?.waiting) return;
+    if (typeof raw !== 'string') return;
+    let m: any;
+    try { m = JSON.parse(raw); } catch { return; }
+    if (m?.type !== 'join') return;
 
-    const other = this.ctx.getWebSockets().find(
-      (s) => s !== ws && s.readyState === WebSocket.OPEN && s.deserializeAttachment()?.waiting,
-    );
+    const send = (msg: unknown) => { try { ws.send(JSON.stringify(msg)); } catch {} };
+    const playerId = parsePlayerId(m.playerId);
+    if (!playerId) return send({ type: 'error', ...fail('bad_request') });
+    if (ws.deserializeAttachment()?.waiting) return;
+
+    const conflict = this.bound(playerId, ws);
+    if (conflict) return send({ type: 'error', ...conflict });
+
+    const other = this.ctx.getWebSockets().find((s) => {
+      if (s === ws || s.readyState !== WebSocket.OPEN) return false;
+      const a = s.deserializeAttachment();
+      return a?.waiting && a.playerId;
+    });
     if (!other) {
-      ws.serializeAttachment({ waiting: true });
-      ws.send(JSON.stringify({ type: 'queued' }));
-      return;
+      ws.serializeAttachment({ waiting: true, playerId });
+      return send({ type: 'queued' });
     }
 
-    other.serializeAttachment({ waiting: false }); // await 전에 먼저 표시 (중복 매칭 방지)
+    // ---- 매칭 성사. 아래 await 전에 동기적으로 두 사람을 '방에 속함'으로 표시한다. (중복 매칭 방지)
+    const otherId: string = other.deserializeAttachment().playerId;
+    other.serializeAttachment({ waiting: false });
+    ws.serializeAttachment({ waiting: false });
+
     const id = this.env.ROOM.newUniqueId();
+    const roomId = id.toString();
     const tokens: [string, string] = [crypto.randomUUID(), crypto.randomUUID()];
-    await this.env.ROOM.get(id).init(tokens);
+    const now = Date.now();
+    this.run(
+      'INSERT INTO rooms (id, mode, name, is_public, invite_key, host, guest, status, created_at, expires_at) VALUES (?, ?, ?, 0, NULL, ?, ?, ?, ?, ?)',
+      roomId, 'random', '', playerId, otherId, 'drafting', now, draftExpiry(now),
+    );
+
+    try {
+      await this.env.ROOM.get(id).init(tokens);
+    } catch (e) {
+      console.error('room init failed', e);
+      this.run('DELETE FROM rooms WHERE id = ?', roomId);
+      for (const s of [ws, other]) {
+        try { s.send(JSON.stringify({ type: 'error', ...fail('server') })); s.close(1011, 'error'); } catch {}
+      }
+      return;
+    }
+    await this.armAlarm();
 
     [ws, other].forEach((s, i) => {
-      s.send(JSON.stringify({ type: 'matched', roomId: id.toString(), token: tokens[i] }));
-      s.close(1000, 'matched');
+      try {
+        s.send(JSON.stringify({ type: 'matched', roomId, token: tokens[i] }));
+        s.close(1000, 'matched');
+      } catch {}
     });
   }
 
   async webSocketClose(ws: WebSocket, code: number) {
     try { ws.close(code === 1005 ? 1000 : code); } catch {}
   }
+
+  // ---------------------------------------------------------------- 방 만들기 (RPC)
+
+  async createRoom(rawPlayerId: string, rawName: string, isPublic: boolean): Promise<CreateResult> {
+    const playerId = parsePlayerId(rawPlayerId);
+    if (!playerId) return fail('bad_request');
+    const name = cleanRoomName(rawName);
+    if (!name) return fail('bad_name');
+
+    const conflict = this.bound(playerId);
+    if (conflict) return conflict;
+
+    this.prune();
+    const open = this.q<{ c: number }>("SELECT COUNT(*) AS c FROM rooms WHERE mode = 'custom' AND status = 'waiting'")[0].c;
+    if (open >= MAX_WAITING_ROOMS) return fail('too_many_rooms');
+
+    const id = this.env.ROOM.newUniqueId();
+    const roomId = id.toString();
+    const token = crypto.randomUUID();
+    const inviteKey = isPublic ? null : newInviteKey();
+    const now = Date.now();
+    this.run(
+      'INSERT INTO rooms (id, mode, name, is_public, invite_key, host, guest, status, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)',
+      roomId, 'custom', name, isPublic ? 1 : 0, inviteKey, playerId, 'waiting', now, now + WAIT_MAX_MS + LOBBY_SLACK_MS,
+    );
+
+    let ok = false;
+    try { ok = await this.env.ROOM.get(id).initCustom({ token, name, isPublic, inviteKey }); }
+    catch (e) { console.error('room initCustom failed', e); }
+    if (!ok) {
+      this.run('DELETE FROM rooms WHERE id = ?', roomId);
+      return fail('server');
+    }
+    await this.armAlarm();
+    return { ok: true, roomId, token, inviteKey };
+  }
+
+  async joinRoom(rawPlayerId: string, roomId: string, key: string | null): Promise<JoinResult> {
+    const playerId = parsePlayerId(rawPlayerId);
+    if (!playerId || !ROOM_ID_RE.test(roomId)) return fail('bad_request');
+
+    const row = this.q<Row>("SELECT * FROM rooms WHERE id = ? AND mode = 'custom' AND expires_at > ?", roomId, Date.now())[0];
+    if (!row) return fail('not_found');
+
+    const conflict = this.bound(playerId); // 방장이 자기 방 링크를 열면 여기서 '이미 이 방에 있음'으로 돌아간다
+    if (conflict) return conflict;
+    if (row.status !== 'waiting') return fail('in_progress');
+    if (!row.is_public && !safeEqual(key ?? '', row.invite_key ?? '')) return fail('forbidden');
+
+    // ---- 자리 예약: await 전에 동기적으로 처리해야 동시에 들어온 두 번째 사람이 막힌다.
+    const token = crypto.randomUUID();
+    this.run('UPDATE rooms SET guest = ?, status = ?, expires_at = ? WHERE id = ?', playerId, 'drafting', draftExpiry(Date.now()), roomId);
+
+    let started: boolean | null = null; // null: 호출 자체가 실패
+    try { started = await this.env.ROOM.get(this.env.ROOM.idFromString(roomId)).startDraft(token); }
+    catch (e) { console.error('room startDraft failed', e); }
+
+    if (started !== true) {
+      if (started === false) this.run('DELETE FROM rooms WHERE id = ?', roomId); // 방이 이미 사라짐
+      else this.run('UPDATE rooms SET guest = NULL, status = ?, expires_at = ? WHERE id = ?', 'waiting', row.expires_at, roomId);
+      return fail(started === false ? 'not_found' : 'server');
+    }
+    await this.armAlarm();
+    return { ok: true, roomId, token };
+  }
+
+  // 방 한 개의 공개 정보 (초대 링크 확인 화면용). 초대 키는 절대 포함하지 않는다.
+  getRoom(roomId: string): RoomInfo | null {
+    if (!ROOM_ID_RE.test(roomId)) return null;
+    const r = this.q<Row>("SELECT * FROM rooms WHERE id = ? AND mode = 'custom' AND expires_at > ?", roomId, Date.now())[0];
+    return r ? toInfo(r) : null;
+  }
+
+  // 메인 페이지 방 목록: 공개/비공개 모두 포함 (비공개는 클라이언트에서 클릭 불가로 표시). 초대 키는 포함하지 않는다.
+  listRooms(): { now: number; rooms: RoomInfo[] } {
+    this.prune();
+    const rows = this.q<Row>(
+      "SELECT * FROM rooms WHERE mode = 'custom' AND expires_at > ? ORDER BY (status = 'waiting') DESC, created_at DESC LIMIT ?",
+      Date.now(), LIST_LIMIT,
+    );
+    return { now: Date.now(), rooms: rows.map(toInfo) };
+  }
+
+  // Room이 호출: 드래프트 종료 / 방 닫힘 / 만료
+  releaseRoom(roomId: string) {
+    this.run('DELETE FROM rooms WHERE id = ?', roomId);
+  }
+
+  // ---------------------------------------------------------------- 정리
+
+  async alarm() {
+    this.prune();
+    await this.armAlarm();
+  }
+
+  private prune() {
+    this.run('DELETE FROM rooms WHERE expires_at <= ?', Date.now());
+  }
+
+  private async armAlarm() {
+    const { next } = this.q<{ next: number | null }>('SELECT MIN(expires_at) AS next FROM rooms')[0];
+    if (next != null) await this.ctx.storage.setAlarm(Math.max(next, Date.now()) + 1000);
+  }
+}
+
+function toInfo(r: Row): RoomInfo {
+  return { id: r.id, name: r.name, isPublic: !!r.is_public, status: r.status === 'waiting' ? 'waiting' : 'drafting', createdAt: r.created_at };
 }
