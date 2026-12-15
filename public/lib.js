@@ -1,11 +1,13 @@
 // 클라이언트 공용 유틸
 
-// 카드 번호 -> 이미지 URL (예: 10564 -> .../1/5/64_1.png, 7166 -> .../0/71/66_1.png)
+// 이미지 서버(ygo-img 워커) 주소. 배포 후 나오는 주소로 바꾸세요. (끝에 / 없이)
+// 나중에 커스텀 도메인(예: https://img.example.com)을 붙이면 이 한 줄만 고치면 됩니다.
+export const IMG_BASE = 'https://ygo-img.0n0.workers.dev';
+
+// 카드 번호 -> 이미지 URL (예: 4007 -> <IMG_BASE>/4007.webp)
+// ygo-img 의 img/ 폴더가 워커의 루트로 서빙되므로 경로에 "img/" 는 들어가지 않는다.
 export function imageUrl(id) {
-  const a = Math.floor(id / 10000);
-  const b = Math.floor((id % 10000) / 100);
-  const c = id % 100;
-  return `https://artworks-en-n.ygoresources.com/${a}/${b}/${c}_1.png`;
+  return `${IMG_BASE}/${id}.webp`;
 }
 
 // .ydk 는 공식 DB 번호(id)가 아니라 카드 패스코드(code)를 사용한다.
