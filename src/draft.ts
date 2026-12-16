@@ -12,8 +12,9 @@ export type Kind = 'main' | 'extra';
 // 카드 풀의 금제 기준. 해당 형식의 금지 카드는 서버가 제시하지 않는다. (금지 목록: regulation.ts)
 //   ocg: OCG 금제 / tcg: TCG 금제 / md: 마스터 듀얼 금제 / all: 무금제 (모든 카드 허용)
 //   pack: 고른 카드팩(Settings.packs)에 들어 있는 카드만 허용 (금지 카드 목록은 쓰지 않는다)
-export type Format = 'ocg' | 'tcg' | 'md' | 'all' | 'pack';
-export const FORMATS: readonly Format[] = ['ocg', 'tcg', 'md', 'all', 'pack'];
+//   goat: GOAT 금제 (게이트볼, 2005.3). 당시 금지 카드와 그 이후에 나온 모든 카드가 나오지 않는다.
+export type Format = 'ocg' | 'tcg' | 'md' | 'all' | 'pack' | 'goat';
+export const FORMATS: readonly Format[] = ['ocg', 'tcg', 'md', 'all', 'pack', 'goat'];
 export const isFormat = (v: unknown): v is Format => (FORMATS as readonly unknown[]).includes(v);
 export interface Settings {
   packSize: number;     // 서버가 한 번에 제시하는 카드 수
@@ -81,8 +82,8 @@ const isInt = (v: unknown): v is number => typeof v === 'number' && Number.isInt
 // 진행 횟수의 범위: 메인은 40장 이상 60장 이하, 엑스트라는 15장 이하가 되도록 packSize 로 나눈 값
 // (packSize 가 2~15 이면 40~60 사이에 packSize 의 배수가 항상 존재한다)
 // 금지 카드를 뺀 풀 크기 중 가장 작은 값(스냅샷 기준)으로 계산하므로 어느 형식에서도 카드가 모자라지 않는다.
-// (PACK 은 고른 팩에 따라 풀이 달라지므로 여기서 빼고, parseSettings 에서 고른 팩 기준으로 따로 검사한다)
-const legalSize = (kind: Kind) => Math.min(...FORMATS.filter((f) => f !== 'pack').map((f) => legalPool(snapshotForbidden(f))[kind].length));
+// (GOAT 은 풀이 훨씬 작아(엑스트라 약 60장) 전체 상한을 끌어내리지 않도록 빼고, 아래에서 따로 검사한다. PACK 은 고른 팩에 따라 풀이 달라지므로 여기서 빼고, parseSettings 에서 고른 팩 기준으로 따로 검사한다)
+const legalSize = (kind: Kind) => Math.min(...FORMATS.filter((f) => f !== 'pack' && f !== 'goat').map((f) => legalPool(snapshotForbidden(f))[kind].length));
 export const maxRounds = (packSize: number) => ({
   minMain: Math.ceil(LIMITS.mainDeckMin / packSize),
   main: Math.min(Math.floor(LIMITS.mainDeck / packSize), Math.floor(legalSize('main') / (2 * packSize))),
@@ -114,8 +115,15 @@ export function parseSettings(raw: unknown): Settings | null {
     const have = packCounts(packs);
     if (have.main < 2 * packSize * mainRounds || have.extra < 2 * packSize * extraRounds) return null;
   }
+  if (format === 'goat') {
+    const have = formatPoolSize('goat');
+    if (have.main < 2 * packSize * mainRounds || have.extra < 2 * packSize * extraRounds) return null;
+  }
   return { packSize, pickCount, mainRounds, extraRounds, order, timeMin, format, packs };
 }
+
+// 금제 형식별 풀 크기 (메인/엑스트라). 클라이언트의 사전 검사용으로 /api/config 에도 내려 준다.
+export const formatPoolSize = (f: Format) => { const p = legalPool(snapshotForbidden(f)); return { main: p.main.length, extra: p.extra.length }; };
 
 export const sameSettings = (a: Settings, b: Settings) =>
   a.packSize === b.packSize && a.pickCount === b.pickCount && a.mainRounds === b.mainRounds &&

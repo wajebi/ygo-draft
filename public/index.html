@@ -435,15 +435,16 @@ function getPacks() {
 }
 getPacks();
 
-const FORMAT = { ocg: 'OCG 금제', tcg: 'TCG 금제', md: 'MD 금제', all: '무금제', pack: 'PACK (카드팩 지정)' }; // 서버가 제시하는 카드 풀의 금제 기준 (금지 카드는 나오지 않는다. 무금제는 모든 카드가 나온다)
+const FORMAT = { ocg: 'OCG 금제', tcg: 'TCG 금제', md: 'MD 금제', all: '무금제', pack: 'PACK (카드팩 지정)', goat: 'GOAT (2005.3 게이트볼)' }; // 서버가 제시하는 카드 풀의 금제 기준 (금지 카드는 나오지 않는다. 무금제는 모든 카드가 나온다)
 const FORMAT_NOTE = { // 상세 표시용 설명
-  ocg: 'OCG 금제 (금지 카드 제외)', tcg: 'TCG 금제 (금지 카드 제외)', md: '마스터 듀얼 금제 (금지 카드 제외)', all: '무금제 (모든 카드 허용)', pack: 'PACK (고른 카드팩의 카드만 허용)',
+  ocg: 'OCG 금제 (금지 카드 제외)', tcg: 'TCG 금제 (금지 카드 제외)', md: '마스터 듀얼 금제 (금지 카드 제외)', all: '무금제 (모든 카드 허용)', pack: 'PACK (고른 카드팩의 카드만 허용)', goat: 'GOAT 금제 (2005.3 게이트볼 금지 카드 + 이후 출시 카드 제외)',
 };
 const FORMAT_HINT = { // 방 만들기 화면의 도움말
   ocg: '서버가 제시하는 카드에서 OCG 금제의 금지 카드를 뺍니다. 제한·준제한 카드는 한 번에 한 장만 나오므로 덱이 금제를 넘지 않아요.',
   tcg: '서버가 제시하는 카드에서 TCG 금제의 금지 카드를 뺍니다. 제한·준제한 카드는 한 번에 한 장만 나오므로 덱이 금제를 넘지 않아요.',
   md: '서버가 제시하는 카드에서 현재 마스터 듀얼 금제의 금지 카드를 뺍니다. 제한·준제한 카드는 한 번에 한 장만 나오므로 덱이 금제를 넘지 않아요.',
   all: '금제를 적용하지 않습니다. 금지 카드를 포함한 모든 카드가 나올 수 있어요.',
+  goat: '2005년 3월 게이트볼 금제의 금지 카드와, 당시 마지막 카드(고고한 격투가) 이후에 출시된 모든 카드가 나오지 않습니다. 카드 풀이 작아서 엑스트라 덱 진행 횟수가 제한될 수 있어요.',
   pack: '고른 카드팩에 들어 있는 카드만 나옵니다. 여러 팩을 고르면 그 합집합이에요. OCG/TCG 금지 카드 목록은 따로 적용하지 않습니다.',
 };
 // PACK 금제의 표시용 문구
@@ -621,6 +622,12 @@ function settingsForm(root, init, onChange) {
           if (cap.main < needM || cap.extra < needE) errs.packs = `고른 카드팩에서 나올 수 있는 카드가 모자라요. (메인 ${cap.main}장 / 필요 ${needM}장 · 엑스트라 ${cap.extra}장 / 필요 ${needE}장) 팩을 더 고르거나 진행 횟수를 줄여 주세요.`;
         }
       }
+    }
+
+    const gp = v.format === 'goat' ? CFG.formatPools?.goat : null; // GOAT 은 풀이 작아 진행 횟수에 따라 카드가 모자랄 수 있다
+    if (gp && nOk && int(v.mainRounds) && int(v.extraRounds)) {
+      const needM = 2 * v.packSize * v.mainRounds, needE = 2 * v.packSize * v.extraRounds;
+      if (gp.main < needM || gp.extra < needE) errs.format = `GOAT 금제의 카드 풀이 모자라요. (메인 ${gp.main}장 / 필요 ${needM}장 · 엑스트라 ${gp.extra}장 / 필요 ${needE}장) 진행 횟수나 카드 수를 줄여 주세요.`;
     }
 
     const hint = {
@@ -1084,17 +1091,17 @@ async function joinRoom(id, key) {
 /* ---------- 방 만들기 ---------- */
 let createForm = null;
 
-/* ---------- 조건 공유 링크 (#rules/<카드수>.<고를수>.<메인>.<엑스트라>.<순서 m|e|r>.<분>[.<금제 o|t|m|a|p>][~<카드팩 id>-<id>...][/<방 이름>]) ---------- */
+/* ---------- 조건 공유 링크 (#rules/<카드수>.<고를수>.<메인>.<엑스트라>.<순서 m|e|r>.<분>[.<금제 o|t|m|a|p|g>][~<카드팩 id>-<id>...][/<방 이름>]) ---------- */
 // 링크에는 규칙(과 선택적으로 방 이름)만 담긴다. 공개 여부·초대 키·방 ID 는 담기지 않으며, 링크로는 방이 만들어지지 않는다.
 // (받은 사람이 방 만들기 화면에서 확인하고 직접 만든다. 값이 규칙에 어긋나도 서버가 다시 검사한다.)
 const ORD_CODE = { main: 'm', extra: 'e', random: 'r' }, CODE_ORD = { m: 'main', e: 'extra', r: 'random' };
-const FMT_CODE = { ocg: 'o', tcg: 't', md: 'm', all: 'a', pack: 'p' }, CODE_FMT = { o: 'ocg', t: 'tcg', m: 'md', a: 'all', p: 'pack' }; // 금제 코드가 없는 예전 링크는 OCG
+const FMT_CODE = { ocg: 'o', tcg: 't', md: 'm', all: 'a', pack: 'p', goat: 'g' }, CODE_FMT = { o: 'ocg', t: 'tcg', m: 'md', a: 'all', p: 'pack', g: 'goat' }; // 금제 코드가 없는 예전 링크는 OCG
 const rulesLink = (st, name) => `${location.origin}${location.pathname}#rules/`
   + [st.packSize, st.pickCount, st.mainRounds, st.extraRounds, ORD_CODE[st.order], st.timeMin, FMT_CODE[st.format ?? 'ocg']].join('.')
   + (st.format === 'pack' && st.packs?.length ? '~' + st.packs.join('-') : '')
   + (name ? '/' + encodeURIComponent(name) : '');
 function parseRules() {
-  const m = location.hash.match(/^#rules\/(\d{1,2})\.(\d{1,2})\.(\d{1,2})\.(\d{1,2})\.([mer])\.(\d{1,2})(?:\.([otmap]))?(?:~([0-9a-z]{6}(?:-[0-9a-z]{6}){0,49}))?(?:\/(.{0,2000}))?$/); // 이름은 퍼센트 인코딩 상태라 길다(한글 9자/글자). 너무 길면 이름만 30자로 자르고 규칙은 살린다
+  const m = location.hash.match(/^#rules\/(\d{1,2})\.(\d{1,2})\.(\d{1,2})\.(\d{1,2})\.([mer])\.(\d{1,2})(?:\.([otmapg]))?(?:~([0-9a-z]{6}(?:-[0-9a-z]{6}){0,49}))?(?:\/(.{0,2000}))?$/); // 이름은 퍼센트 인코딩 상태라 길다(한글 9자/글자). 너무 길면 이름만 30자로 자르고 규칙은 살린다
   if (!m) return null;
   let name = '';
   if (m[9]) {

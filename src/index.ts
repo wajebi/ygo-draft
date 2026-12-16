@@ -3,7 +3,7 @@ import { Matchmaker } from './matchmaker';
 import { Room } from './room';
 import { Archive } from './archive';
 import { HTTP_STATUS, ROOM_ID_RE, type Fail } from './lobby';
-import { DEFAULT_SETTINGS, LIMITS, maxRounds } from './draft';
+import { DEFAULT_SETTINGS, LIMITS, maxRounds, formatPoolSize } from './draft';
 import { listPacks, packCounts, isPackId } from './packs';
 
 export { Matchmaker, Room, Archive };
@@ -43,7 +43,7 @@ export default {
     }
     // 방 설정의 기본값/상·하한: GET /api/config  (클라이언트 입력 화면용. 검증은 항상 서버가 다시 한다)
     if (pathname === '/api/config' && req.method === 'GET') {
-      return Response.json({ defaults: DEFAULT_SETTINGS, limits: LIMITS, maxRounds: Object.fromEntries(
+      return Response.json({ defaults: DEFAULT_SETTINGS, limits: LIMITS, formatPools: { goat: formatPoolSize('goat') }, maxRounds: Object.fromEntries(
         Array.from({ length: LIMITS.packMax - LIMITS.packMin + 1 }, (_, i) => [LIMITS.packMin + i, maxRounds(LIMITS.packMin + i)])) },
         { headers: { 'cache-control': 'public, max-age=300' } });
     }

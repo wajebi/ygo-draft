@@ -1,5 +1,7 @@
 import snapshot from './regulation.json';
 import type { Format } from './draft';
+import goat from './goat.json';
+import pool from './pool.json';
 
 // 금제(제한 목록) 데이터: 금지(0장) 카드만 뽑아서 쓴다. 제한/준제한 카드는 드래프트에서 한 번에 한 장씩만 나오므로
 // (카드 풀은 카드마다 한 장) 어느 쪽이든 덱이 금제 수량을 넘을 수 없다.
@@ -14,13 +16,19 @@ const TTL_MS = 60 * 60 * 1000;
 const TIMEOUT_MS = 3000;
 
 // API 경로. null 이면 금지 카드가 없는 형식(무금제)이다.
-const SOURCE: Record<Format, string | null> = { ocg: 'ocg', tcg: 'tcg', md: 'master-duel', all: null, pack: null };
+const SOURCE: Record<Format, string | null> = { ocg: 'ocg', tcg: 'tcg', md: 'master-duel', all: null, pack: null, goat: null };
 
 const NONE: ReadonlySet<number> = new Set();
-type Snapshotted = Exclude<Format, 'all' | 'pack'>; // pack 은 금지 카드 대신 '허용할 팩'을 쓴다 (packs.ts)
+type Snapshotted = Exclude<Format, 'all' | 'pack' | 'goat'>; // pack 은 금지 카드 대신 '허용할 팩'을 쓴다 (packs.ts)
 const snapshots = snapshot as Record<Snapshotted, { date: string; forbidden: number[] }>;
 
-export const snapshotForbidden = (f: Format): ReadonlySet<number> => (f === 'all' || f === 'pack' ? NONE : new Set(snapshots[f].forbidden));
+// GOAT(게이트볼 2005.3): 당시 금지 카드 + 기준 카드(고고한 격투가) 이후에 나온 모든 카드. 고정된 과거 금제라 받아올 데이터 없이 번들된 값만 쓴다. (scripts/build-goat.mjs)
+let goatSet: ReadonlySet<number> | undefined;
+const goatForbidden = (): ReadonlySet<number> =>
+  (goatSet ??= new Set([...goat.banned, ...pool.main.filter((id) => id > goat.cutoff), ...pool.extra.filter((id) => id > goat.cutoff)]));
+
+export const snapshotForbidden = (f: Format): ReadonlySet<number> =>
+  f === 'all' || f === 'pack' ? NONE : f === 'goat' ? goatForbidden() : new Set(snapshots[f].forbidden);
 
 const cache = new Map<Format, { set: ReadonlySet<number>; at: number }>();
 
@@ -42,6 +50,7 @@ async function fetchForbidden(format: Snapshotted, path: string): Promise<Readon
 // 이 형식의 현재 금지 카드 집합 (konami_id). 절대 실패하지 않는다.
 export async function loadForbidden(format: Format): Promise<ReadonlySet<number>> {
   const path = SOURCE[format];
+  if (format === 'goat') return goatForbidden();
   if (path === null || format === 'all' || format === 'pack') return NONE; // 무금제: 모든 카드가 나온다
 
   const hit = cache.get(format);
