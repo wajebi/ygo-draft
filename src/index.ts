@@ -4,6 +4,7 @@ import { Room } from './room';
 import { Archive } from './archive';
 import { HTTP_STATUS, ROOM_ID_RE, type Fail } from './lobby';
 import { DEFAULT_SETTINGS, LIMITS, maxRounds } from './draft';
+import { listPacks, packCounts, isPackId } from './packs';
 
 export { Matchmaker, Room, Archive };
 
@@ -45,6 +46,16 @@ export default {
       return Response.json({ defaults: DEFAULT_SETTINGS, limits: LIMITS, maxRounds: Object.fromEntries(
         Array.from({ length: LIMITS.packMax - LIMITS.packMin + 1 }, (_, i) => [LIMITS.packMin + i, maxRounds(LIMITS.packMin + i)])) },
         { headers: { 'cache-control': 'public, max-age=300' } });
+    }
+    // PACK 금제용 카드팩 목록: GET /api/packs  ->  [{ id, name, code, date, main, extra }]  (main/extra = 그 팩에서 나올 수 있는 카드 수)
+    if (pathname === '/api/packs' && req.method === 'GET') {
+      return Response.json(listPacks(), { headers: { 'cache-control': 'public, max-age=300' } });
+    }
+    // 고른 카드팩들에서 나올 수 있는 카드 수 (겹치는 카드는 한 장): GET /api/packs/count?ids=<id>,<id>  ->  { main, extra }
+    if (pathname === '/api/packs/count' && req.method === 'GET') {
+      const ids = (new URL(req.url).searchParams.get('ids') ?? '').split(',').filter(Boolean);
+      if (ids.length < 1 || ids.length > LIMITS.packsMax || !ids.every(isPackId)) return reply(fail('bad_request'));
+      return Response.json(packCounts(ids), { headers: { 'cache-control': 'public, max-age=300' } });
     }
     // 방 만들기: POST /api/rooms  { playerId, name, public, settings }
     if (pathname === '/api/rooms' && req.method === 'POST') {

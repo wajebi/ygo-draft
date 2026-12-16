@@ -5,6 +5,7 @@ import {
   dealPacks, defaultPlan, makePlan, parsePicks, parseSettings, randInt, randomPicks, buildDecks, sameSettings,
   type Kind, type Pack, type Picks, type Seat, type Settings, type Turn, type TurnBy,
 } from './draft';
+import { loadForbidden } from './regulation';
 import { WAIT_GRACE_MS, WAIT_MAX_MS, newInviteKey } from './lobby';
 
 const STATE_VERSION = 3; // 새 필드는 모두 선택값이라 v3 상태와 호환된다. (진행 중이던 방을 폐기하지 않는다)
@@ -72,9 +73,10 @@ export class Room extends DurableObject<Env> {
   // Matchmaker가 RPC로 호출: 무작위 매칭 — 기존 규칙으로 곧바로 시작
   async init(tokens: [string, string]) {
     const settings = DEFAULT_SETTINGS, plan = makePlan(settings);
+    const forbidden = await loadForbidden(settings.format);
     this.s = {
       v: STATE_VERSION, phase: 'drafting', tokens, settings, plan, deadline: Date.now() + draftMs(settings),
-      packs: dealPacks(settings, plan),
+      packs: dealPacks(settings, plan, forbidden),
       picks: [Array(plan.length).fill(null), Array(plan.length).fill(null)],
       finishedAt: [null, null], chooser: null, chooseDeadline: null, turn: null, endedAt: null,
     };
@@ -214,13 +216,19 @@ export class Room extends DurableObject<Env> {
   // ---- 0-c) 시작: 방장만, 상대가 입장해 있고 '준비 완료' 상태일 때만 ----
   private async onStart(s: State, p: Seat) {
     if (s.phase !== 'lobby' || p !== 0) return;
+    // 금제 목록을 받아 오는 동안(await) 다른 메시지가 끼어들 수 있으므로, 받은 뒤에 조건을 다시 확인한다. (중복 시작 방지)
+    const forbidden = await loadForbidden(cfg(s).format);
+    if (s.phase !== 'lobby') return;
     if (!this.isOnline(1)) return void this.sendTo(p, { type: 'error', code: 'guest_offline' });
     if (!s.guestReady) return void this.sendTo(p, { type: 'error', code: 'not_ready' });
+
+    // 시작 직전에 설정을 다시 검증한다. (카드팩 목록이 다시 빌드되어 고른 팩이 사라졌거나 카드가 모자라게 된 경우를 막는다)
+    if (!parseSettings(cfg(s))) return void this.sendTo(p, { type: 'error', code: 'bad_settings' });
 
     const settings = cfg(s), plan = makePlan(settings);
     s.phase = 'drafting';
     s.plan = plan;
-    s.packs = dealPacks(settings, plan);
+    s.packs = dealPacks(settings, plan, forbidden);
     s.picks = [Array(plan.length).fill(null), Array(plan.length).fill(null)];
     s.finishedAt = [null, null];
     s.deadline = Date.now() + draftMs(settings);

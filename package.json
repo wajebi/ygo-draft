@@ -5,6 +5,8 @@
   "scripts": {
     "build:passcodes": "node scripts/make-passcodes.mjs",
     "build:pool": "node scripts/build-pool.mjs",
+    "build:regulation": "node scripts/build-regulation.mjs",
+    "build:packs": "node scripts/build-packs.mjs",
     "dev": "wrangler dev",
     "deploy": "wrangler deploy"
   },
